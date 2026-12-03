@@ -1,6 +1,6 @@
 # Immersion user manual
 
-Immersion watches your project folders and saves earlier copies of supported project files as you work. You can see those saved versions in a graph and return to one if needed. This manual covers Immersion 0.2.8.
+Immersion watches your project folders and saves earlier copies of supported project files as you work. You can see those saved versions in a graph and return to one if needed. This manual covers Immersion 0.3.0.
 
 ![Immersion with illustrative music projects and a branched version history](images/immersion-music.png)
 
