@@ -28,7 +28,14 @@ pub struct ConfirmState {
 
 pub enum ConfirmAction {
     ResetConfig,
+    Noop,
     DeleteVersion(String),
+    GlobalPrune(usize),
+    TrashProject {
+        paths: Vec<std::path::PathBuf>,
+        root: String,
+        layout: String,
+    },
     RemoveFolder(i32),
 }
 
@@ -128,13 +135,34 @@ impl HueAnim {
 const FILE_ICON_PIXELS: usize = 128;
 
 /// Lowercase extension of a file name, empty when it has none.
-fn file_extension(file_name: &str) -> String {
+/// Avoids heap allocation when checking against the icon cache.
+fn file_extension_str(file_name: &str) -> Option<&str> {
     match file_name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
-            extension.to_ascii_lowercase()
-        }
-        _ => String::new(),
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => Some(extension),
+        _ => None,
     }
+}
+
+fn file_extension(file_name: &str) -> String {
+    file_extension_str(file_name)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+/// Cached text widths and localized option lists for the active language,
+/// recomputed only when the language changes rather than on every frame.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UiTextMetrics {
+    pub language: &'static str,
+    pub sort_combo_width: f32,
+    pub projects_title_width: f32,
+    pub sort_label_width: f32,
+    pub detail_key_width: f32,
+    pub version_actions_min_width: f32,
+    pub sort_options: Vec<String>,
+    pub log_options: Vec<String>,
+    pub scheme_options: Vec<String>,
+    pub language_options: Vec<String>,
 }
 
 /// Signed distance from `from` to `to` the short way around the colour wheel.
@@ -165,11 +193,16 @@ pub struct RootView {
     pub project_note_input: Entity<TextInput>,
     pub version_note_input: Entity<TextInput>,
     pub retention_input: Entity<TextInput>,
+    pub pruner_keep_input: Entity<TextInput>,
+    pub global_pruner_keep_input: Entity<TextInput>,
 
-    // Modals. Settings is the app's own panel; the layout and confirm
+    // Modals. Options is the app's own panel; the layout and confirm
     // dialogs are vampir dialogs, so whether one is up lives in `controls`
     // and these only carry what it shows.
     pub settings_open: bool,
+    pub global_prune_snapshot: musit_core::backend::GlobalPruneSnapshot,
+    pub(crate) pruner: Option<crate::ui::pruner::PrunerState>,
+    pub(crate) context_target: Option<crate::ui::context_menus::Target>,
     pub update_settings_error: bool,
     // Refresh platform/config state on opening Settings and on explicit changes.
     pub settings_launch_needs_approval: bool,
@@ -182,7 +215,13 @@ pub struct RootView {
 
     // Version manager state.
     pub vm_graph: Vec<GraphNode>,
+    pub(crate) graph_paint: std::rc::Rc<crate::ui::version_manager::GraphPaintData>,
+    /// Per-node ancestry flag for `vm_selected_id`, recomputed only when the
+    /// graph or selection changes (zero allocations during render/paint).
+    pub(crate) selected_ancestors: std::rc::Rc<Vec<bool>>,
     pub vm_selected_id: String,
+    /// Cached localized text widths for headers and inspector keys.
+    pub(crate) ui_metrics: UiTextMetrics,
     pub vm_graph_extent: (f32, f32),
     /// Column count the graph was last laid out for (see `sync_graph_columns`).
     pub vm_graph_columns: usize,
@@ -319,6 +358,7 @@ impl RootView {
         self.tab_name_input.update(cx, |input, _| {
             input.placeholder = crate::i18n::tr("input.tab_name").into()
         });
+        self.ui_metrics.language = "";
         cx.notify();
     }
 
@@ -372,6 +412,12 @@ impl RootView {
             input.set_text(&backend.snapshot_retention().to_string(), cx);
             input
         });
+        let pruner_keep_input = cx.new(|cx| TextInput::new(cx, "", false, field_style(&theme)));
+        let global_pruner_keep_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "", false, field_style(&theme));
+            input.set_text(&backend.storage_saver_keep().to_string(), cx);
+            input
+        });
         let tab_name_input = cx.new(|cx| {
             TextInput::new(
                 cx,
@@ -417,6 +463,50 @@ impl RootView {
             });
         }
 
+        // Pruner spinbox direct entry: update preview live when a valid count is typed.
+        {
+            let weak = cx.entity().downgrade();
+            pruner_keep_input.update(cx, |input, _| {
+                input.on_change = Some(Box::new(move |text, cx| {
+                    let Ok(value) = text.trim().parse::<usize>() else {
+                        return;
+                    };
+                    if value == 0 {
+                        return;
+                    }
+                    if let Some(root) = weak.upgrade() {
+                        root.update(cx, |root, cx| {
+                            if let Some(pruner) = root.pruner.as_mut() {
+                                pruner.set_keep_count(value);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }));
+            });
+        }
+
+        // Global pruner spinbox direct entry: update preview live when within range.
+        {
+            let weak = cx.entity().downgrade();
+            global_pruner_keep_input.update(cx, |input, _| {
+                input.on_change = Some(Box::new(move |text, cx| {
+                    let Ok(value) = text.trim().parse::<i32>() else {
+                        return;
+                    };
+                    if !(1..=500).contains(&value) {
+                        return;
+                    }
+                    if let Some(root) = weak.upgrade() {
+                        root.update(cx, |root, cx| {
+                            root.backend.set_storage_saver_keep(value);
+                            cx.notify();
+                        });
+                    }
+                }));
+            });
+        }
+
         // Search field pushes straight into the backend (onTextEdited).
         {
             let weak = cx.entity().downgrade();
@@ -430,18 +520,23 @@ impl RootView {
             });
         }
 
-        // Backend pump.
+        // Adaptive backend pump: polls fast (50 ms) while scans, saves, or
+        // monitoring init are in flight, relaxes to 250 ms when idle and
+        // visible, and drops to 1 s when hidden in the menu bar / tray.
         cx.spawn(async move |this, cx| {
+            let mut interval = Duration::from_millis(50);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                let alive = this
-                    .update(cx, |root: &mut RootView, cx| root.pump(cx))
-                    .is_ok();
-                if !alive {
+                cx.background_executor().timer(interval).await;
+                let Ok(busy) = this.update(cx, |root: &mut RootView, cx| root.pump(cx)) else {
                     break;
-                }
+                };
+                interval = if busy {
+                    Duration::from_millis(50)
+                } else if crate::is_window_hidden() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis(250)
+                };
             }
         })
         .detach();
@@ -471,7 +566,12 @@ impl RootView {
             project_note_input,
             version_note_input,
             retention_input,
+            pruner_keep_input,
+            global_pruner_keep_input,
             settings_open: false,
+            global_prune_snapshot: musit_core::backend::GlobalPruneSnapshot::default(),
+            pruner: None,
+            context_target: None,
             update_settings_error: false,
             settings_launch_needs_approval: false,
             settings_updates_enabled: true,
@@ -479,7 +579,10 @@ impl RootView {
             layout_dialog: LayoutDialogState::default(),
             confirm: None,
             vm_graph: Vec::new(),
+            graph_paint: std::rc::Rc::default(),
+            selected_ancestors: std::rc::Rc::default(),
             vm_selected_id: String::new(),
+            ui_metrics: UiTextMetrics::default(),
             vm_graph_extent: (0.0, 0.0),
             vm_graph_columns: 0,
             vm_graph_layout_w: 0.0,
@@ -529,10 +632,28 @@ impl RootView {
         self.backend.flush_pending_persist();
     }
 
-    fn pump(&mut self, cx: &mut Context<Self>) {
-        self.backend.process_pending();
+    /// Non-destructively dismisses all transient modals, dialogs, context
+    /// menus, combos, and inline renames when the window is closed/hidden so
+    /// reopening from the menu bar or tray always shows a clean main window.
+    pub fn dismiss_transient_overlays(&mut self, cx: &mut Context<Self>) {
+        self.backend.flush_pending_persist();
+        self.settings_open = false;
+        self.settings_enter_at = None;
+        self.settings_exit_at = None;
+        self.pruner = None;
+        self.confirm = None;
+        self.context_target = None;
+        self.renaming_tab = None;
+        self.controls.close_dialog();
+        self.controls.close_menu();
+        self.controls.close_combo();
+        cx.notify();
+    }
+
+    pub(crate) fn pump(&mut self, cx: &mut Context<Self>) -> bool {
+        let busy = self.backend.process_pending();
         if !self.backend.has_pending_events() {
-            return;
+            return busy;
         }
         let events = self.backend.take_events();
 
@@ -593,6 +714,7 @@ impl RootView {
                 BackendEvent::ConfigReset => {
                     self.refresh_language(cx);
                     self.settings_open = false;
+                    self.pruner = None;
                     self.settings_enter_at = None;
                     self.settings_exit_at = None;
                     self.onboarding = Some(OnboardingStep::Welcome);
@@ -614,7 +736,7 @@ impl RootView {
                         let body = if artifact_name.is_empty() {
                             crate::i18n::tr_args("notification.project_saved", &[("project", &project_name), ("version", &version_label)])
                         } else {
-                            crate::i18n::tr_args("notification.artifact_saved", &[("project", &project_name), ("artifact", &artifact_name), ("version", &version_label)])
+                            crate::i18n::tr_args("notification.artifact_saved", &[("project", &project_name), ("artifact", artifact_name), ("version", &version_label)])
                         };
                         crate::platform::show_notification(crate::i18n::tr("notification.saved"), &body);
                     }
@@ -658,6 +780,7 @@ impl RootView {
             self.project_note_loaded = loaded;
         }
         cx.notify();
+        true
     }
 
     /// Developer detail (on-disk layout: `.immersion/settings.json`, `.musit`
@@ -770,15 +893,38 @@ impl RootView {
             input.style = field;
             cx.notify();
         });
-        self.tab_name_input.update(cx, |input, cx| {
+        self.global_pruner_keep_input.update(cx, |input, cx| {
             input.style = field;
             cx.notify();
         });
+        if self.pruner.is_some() {
+            self.pruner_keep_input.update(cx, |input, cx| {
+                input.style = field;
+                cx.notify();
+            });
+        } else {
+            self.pruner_keep_input.update(cx, |input, _| {
+                input.style = field;
+            });
+        }
+        if self.renaming_tab.is_some() {
+            self.tab_name_input.update(cx, |input, cx| {
+                input.style = field;
+                cx.notify();
+            });
+        } else {
+            self.tab_name_input.update(cx, |input, _| {
+                input.style = field;
+            });
+        }
     }
 
     // ---- Modal helpers ----------------------------------------------------
 
-    fn schedule_modal_exit(cx: &mut Context<Self>, finish: impl FnOnce(&mut RootView) + 'static) {
+    pub(crate) fn schedule_modal_exit(
+        cx: &mut Context<Self>,
+        finish: impl FnOnce(&mut RootView) + 'static,
+    ) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(vampir::easing::MODAL_EXIT)
@@ -823,10 +969,14 @@ impl RootView {
         // Off any text input, so keys typed while the panel is up don't edit
         // fields behind the scrim.
         self.controls.focus_root(window, cx);
-        // Discard any half-typed retention value from a previous visit.
+        // Discard any half-typed retention or global-pruner values from a previous visit.
         let retention = self.backend.snapshot_retention().to_string();
         self.retention_input
             .update(cx, |input, cx| input.set_text(&retention, cx));
+        let global_keep = self.backend.storage_saver_keep().to_string();
+        self.global_pruner_keep_input
+            .update(cx, |input, cx| input.set_text(&global_keep, cx));
+        self.global_prune_snapshot = self.backend.global_prune_snapshot();
         self.refresh_settings_preferences();
         self.settings_open = true;
         self.settings_enter_at = Some(Instant::now());
@@ -944,6 +1094,20 @@ impl RootView {
             Self::load_note_field(&input, &mut loaded, &note, has_selection, force, cx);
             self.version_note_loaded = loaded;
         }
+        self.refresh_selected_ancestors();
+        if let Some(pruner) = self.pruner.as_mut()
+            && pruner.source_nodes.is_empty()
+            && !self.vm_graph.is_empty()
+        {
+            let source = self.backend.selected_project_version_graph();
+            let storage = self.backend.selected_project_storage_snapshot();
+            let refreshed =
+                crate::ui::pruner::PrunerState::new(pruner.project_name.clone(), source, storage);
+            let keep_text = refreshed.keep_count.to_string();
+            *pruner = refreshed;
+            self.pruner_keep_input
+                .update(cx, |input, cx| input.set_text(&keep_text, cx));
+        }
         self.sync_node_fade(&previous_selected);
 
         cx.notify();
@@ -987,6 +1151,7 @@ impl RootView {
         // yank it away on the next refresh.
         self.pending_select_latest = false;
         let previous = std::mem::replace(&mut self.vm_selected_id, version_id.to_string());
+        self.refresh_selected_ancestors();
         if !previous.is_empty() {
             self.node_fade = Some(SelectionFade {
                 to: version_id.to_string(),
@@ -1025,10 +1190,15 @@ impl RootView {
 
     /// The OS document icon for `file_name`, looked up (once) by extension.
     pub fn file_icon(&mut self, file_name: &str) -> Option<Arc<gpui::Image>> {
-        let extension = file_extension(file_name);
-        if extension.is_empty() {
+        let Some(ext) = file_extension_str(file_name) else {
             return None;
+        };
+        if !ext.bytes().any(|b| b.is_ascii_uppercase())
+            && let Some(cached) = self.file_icons.get(ext)
+        {
+            return cached.clone();
         }
+        let extension = file_extension(file_name);
         if let Some(cached) = self.file_icons.get(&extension) {
             return cached.clone();
         }
@@ -1038,13 +1208,96 @@ impl RootView {
         icon
     }
 
+    /// Returns true if `file_name`'s extension already has a cached icon entry.
+    pub fn has_cached_file_icon(&self, file_name: &str) -> bool {
+        let Some(ext) = file_extension_str(file_name) else {
+            return true;
+        };
+        if !ext.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.file_icons.contains_key(ext)
+        } else {
+            self.file_icons.contains_key(&ext.to_ascii_lowercase())
+        }
+    }
+
     /// Cache-only variant of [`Self::file_icon`] for render paths that hold
     /// other borrows of the view; warm the cache with `file_icon` first.
     pub fn cached_file_icon(&self, file_name: &str) -> Option<Arc<gpui::Image>> {
-        self.file_icons
-            .get(&file_extension(file_name))
-            .cloned()
-            .flatten()
+        let ext = file_extension_str(file_name)?;
+        if !ext.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.file_icons.get(ext).cloned().flatten()
+        } else {
+            self.file_icons
+                .get(&ext.to_ascii_lowercase())
+                .cloned()
+                .flatten()
+        }
+    }
+
+    /// Refreshes cached localized text widths whenever the active language changes.
+    pub(crate) fn ensure_ui_metrics(&mut self, window: &Window) -> &UiTextMetrics {
+        let lang = crate::i18n::language();
+        if self.ui_metrics.language != lang {
+            use crate::i18n::tr;
+            use crate::ui::main_view::ui_text_width;
+            use gpui::FontWeight;
+
+            let sort_combo_width = [tr("sort.name"), tr("sort.last_opened")]
+                .into_iter()
+                .map(|option| ui_text_width(window, option, 12.5, FontWeight::NORMAL))
+                .fold(0.0_f32, f32::max)
+                + 44.0;
+            let projects_title_width =
+                ui_text_width(window, tr("main.projects"), 13.0, FontWeight::SEMIBOLD);
+            let sort_label_width =
+                ui_text_width(window, tr("main.sort_by"), 12.0, FontWeight::MEDIUM);
+            let detail_key_width = [
+                tr("versions.file"),
+                tr("versions.path"),
+                tr("versions.opened"),
+            ]
+            .into_iter()
+            .map(|label| ui_text_width(window, label, 12.0, FontWeight::NORMAL))
+            .fold(52.0_f32, f32::max)
+            .ceil()
+                + 6.0;
+            // Sum of the 3 version-column action buttons (text + horizontal
+            // padding + borders) plus inter-button gaps, so Column 3 expands
+            // enough to keep all 3 buttons on one row in wide languages.
+            let button_w = |label: &str, floor: f32| {
+                (ui_text_width(window, label, 12.5, FontWeight::MEDIUM) + 32.0)
+                    .ceil()
+                    .max(floor)
+            };
+            let version_actions_min_width = button_w(tr("versions.delete"), 72.0)
+                + button_w(tr("versions.save_note"), 96.0)
+                + button_w(tr("versions.open"), 104.0)
+                + 28.0; // gaps + breathing room
+
+            self.ui_metrics = UiTextMetrics {
+                language: lang,
+                sort_combo_width,
+                projects_title_width,
+                sort_label_width,
+                detail_key_width,
+                version_actions_min_width,
+                sort_options: vec![
+                    tr("sort.name").to_string(),
+                    tr("sort.last_opened").to_string(),
+                ],
+                log_options: vec![tr("log.info").to_string(), tr("log.debug").to_string()],
+                scheme_options: vec![
+                    tr("appearance.system").to_string(),
+                    tr("appearance.light").to_string(),
+                    tr("appearance.dark").to_string(),
+                ],
+                language_options: crate::i18n::LANGUAGE_NAMES
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            };
+        }
+        &self.ui_metrics
     }
 
     /// Closes the open combo, if any, letting its list fade back out the way
@@ -1069,6 +1322,15 @@ impl RootView {
         self.vm_graph_placement = fitted.placement;
         self.vm_graph_layout_w = layout_w;
         self.vm_graph_extent = graph_layout::extent(&self.vm_graph);
+        self.graph_paint = std::rc::Rc::new(crate::ui::version_manager::GraphPaintData::new(
+            &self.vm_graph,
+        ));
+        self.refresh_selected_ancestors();
+    }
+
+    fn refresh_selected_ancestors(&mut self) {
+        self.selected_ancestors =
+            std::rc::Rc::new(self.graph_paint.ancestors_mask(&self.vm_selected_id));
     }
 
     /// Re-flows the graph if the pane size changed (window or split resize,
@@ -1107,18 +1369,9 @@ impl RootView {
         latest.version.id.clone()
     }
 
-    /// Set of the selected node and all its ancestors (for link highlight).
-    pub fn ancestor_id_set(&self, version_id: &str) -> std::collections::HashSet<String> {
-        let mut ids = std::collections::HashSet::new();
-        let mut current = version_id.to_string();
-        while !current.is_empty() {
-            ids.insert(current.clone());
-            current = self
-                .node_by_id(&current)
-                .map(|node| node.parent_id.clone())
-                .unwrap_or_default();
-        }
-        ids
+    /// Cached per-node ancestry mask for the selected version.
+    pub(crate) fn selected_ancestors(&self) -> std::rc::Rc<Vec<bool>> {
+        self.selected_ancestors.clone()
     }
 
     /// Whether a vampir dialog is on screen, open or fading out.
@@ -1145,6 +1398,13 @@ impl RootView {
         {
             return true;
         }
+        if self
+            .pruner
+            .as_ref()
+            .is_some_and(|p| modal_opacity(p.enter_at, p.exit_at).1)
+        {
+            return true;
+        }
         self.settings_open && modal_opacity(self.settings_enter_at, self.settings_exit_at).1
     }
 
@@ -1159,6 +1419,8 @@ impl RootView {
         } else if self.dialog_showing() {
             // A dialog on its way out passes Escape on; it must not close
             // the settings panel underneath as well.
+        } else if self.pruner.is_some() {
+            self.request_close_pruner(cx);
         } else if self.settings_open {
             self.request_close_settings(cx);
         }
@@ -1177,6 +1439,64 @@ impl RootView {
                     // the pump refreshes once.
                     self.backend.delete_version_by_id(version_id);
                 }
+                ConfirmAction::GlobalPrune(keep_count) => {
+                    let keep_count = *keep_count;
+                    self.backend.prune_all_projects(keep_count);
+                    self.global_prune_snapshot = self.backend.global_prune_snapshot();
+                }
+                ConfirmAction::TrashProject {
+                    paths,
+                    root,
+                    layout,
+                } => {
+                    let paths = paths.clone();
+                    let root = root.clone();
+                    let layout = layout.clone();
+                    let ready = self.backend.pause_folder_monitoring(&root);
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                ready.recv().map_err(|error| error.to_string())?;
+                                crate::ui::context_menus::trash_project_paths(&paths)
+                            })
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if let Err(error) = result {
+                                this.open_confirm(ConfirmState {
+                                    title: crate::i18n::tr("context.trash_failed").into(),
+                                    message: error.to_string(),
+                                    confirm_text: crate::i18n::tr("common.close").into(),
+                                    danger: false,
+                                    action: ConfirmAction::Noop,
+                                });
+                            }
+                            // Refresh the affected workspace even after a partial failure.
+                            // Do not re-add a tab removed while the Trash operation ran.
+                            if this
+                                .backend
+                                .folder_tabs()
+                                .iter()
+                                .any(|tab| tab.path == root)
+                            {
+                                let active = this.backend.projects_folder_path().to_string();
+                                this.backend.load_projects_from_folder(&root, &layout);
+                                if let Some(index) = this
+                                    .backend
+                                    .folder_tabs()
+                                    .iter()
+                                    .position(|tab| tab.path == active)
+                                {
+                                    this.backend.set_active_folder_index(index as i32);
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                ConfirmAction::Noop => {}
                 ConfirmAction::RemoveFolder(index) => {
                     self.pending_select_latest = true;
                     self.backend.remove_projects_folder(*index);
@@ -1214,6 +1534,7 @@ impl Render for RootView {
             self.render_main_view(window, cx).into_any_element()
         };
         let modals = self.render_modal_layer(window, cx);
+        let context_menu = self.render_context_menu(cx);
 
         // Tab, Shift-Tab and Escape are the toolkit's; it puts their handlers
         // on the root, and passes on an Escape it had nothing to close for.
@@ -1221,7 +1542,7 @@ impl Render for RootView {
         // the graph pan is a drag of the app's own and shares the stream.
         let root = vampir::handle_keys(div().id("root"), self, cx)
             .size_full()
-            .font_family(vampir::ui_font())
+            .font(vampir::ui_font_face())
             .bg(crate::ui::lighting::lit(theme.app_background, 0.035))
             .text_color(theme.text_primary)
             .on_action(cx.listener(Self::dismiss))
@@ -1237,7 +1558,8 @@ impl Render for RootView {
                 }),
             )
             .child(body)
-            .children(modals);
+            .children(modals)
+            .children(context_menu);
 
         // Asked after the tree is built, as the toolkit requires: a control
         // that found its target moved while it was being built (a tab whose

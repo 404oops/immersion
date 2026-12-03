@@ -6,7 +6,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 
 pub const MAX_MANIFEST: u64 = 16 * 1024;
@@ -89,12 +89,30 @@ impl Manifest {
     pub fn verify_installer(&self, reader: impl Read) -> Result<()> {
         let mut reader = reader.take(self.size + 1);
         let mut hash = Sha256::new();
-        let size = io::copy(&mut reader, &mut hash)?;
-        if size != self.size || format!("{:x}", hash.finalize()) != self.sha256 {
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            hash.update(&buf[..n]);
+        }
+        if size != self.size || hex_lower(&hash.finalize()) != self.sha256 {
             return Err("update installer size or checksum mismatch".into());
         }
         Ok(())
     }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -106,7 +124,7 @@ mod tests {
         Manifest {
             version: "0.2.6".into(), target: "windows-x64".into(),
             url: "https://github.com/404oops/immersion/releases/download/v0.2.6/ImmersionSetup-0.2.6-windows-x64.exe".into(),
-            size: 3, sha256: format!("{:x}", Sha256::digest(b"exe")),
+            size: 3, sha256: hex_lower(&Sha256::digest(b"exe")),
         }
     }
 

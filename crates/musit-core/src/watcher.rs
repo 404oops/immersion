@@ -17,7 +17,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const DEBOUNCE: Duration = Duration::from_millis(400);
-const SAFETY_SCAN: Duration = Duration::from_millis(5000);
+/// Full-tree safety scan interval when the OS watcher (FSEvents /
+/// ReadDirectoryChangesW / inotify) is active: a low-overhead backstop for
+/// missed OS events without waking the disk every few seconds.
+const SAFETY_SCAN_WITH_OS_WATCHER: Duration = Duration::from_secs(60);
+/// Full-tree polling interval when no OS watcher is available.
+const SAFETY_SCAN_FALLBACK: Duration = Duration::from_secs(5);
 /// How soon an incomplete baseline is taken again, and how many times. A
 /// folder that stays unreadable (no permission) is then left out, as the
 /// safety scan leaves it out, rather than holding monitoring back forever.
@@ -75,12 +80,24 @@ fn scan_tree_state(
     config: &ProjectConfig,
     out: &mut HashMap<String, FileState>,
 ) -> bool {
+    let rel_prefix = relative_file_path(root, current);
+    if rel_prefix.starts_with("..") {
+        return false;
+    }
+    scan_tree_state_inner(Path::new(current), &rel_prefix, config, out)
+}
+
+fn scan_tree_state_inner(
+    current: &Path,
+    rel_prefix: &str,
+    config: &ProjectConfig,
+    out: &mut HashMap<String, FileState>,
+) -> bool {
     let Ok(entries) = fs::read_dir(current) else {
         return false;
     };
     let mut complete = true;
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -88,15 +105,25 @@ fn scan_tree_state(
         if file_type.is_symlink() {
             continue;
         }
-        let absolute = clean_path(&entry.path().to_string_lossy());
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
         if file_type.is_dir() {
             if project_config::is_ignored_directory_name(&name) {
                 continue;
             }
-            complete &= scan_tree_state(root, &absolute, config, out);
+            let child_rel = if rel_prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            complete &= scan_tree_state_inner(&entry.path(), &child_rel, config, out);
             continue;
         }
-        let relative = relative_file_path(root, &absolute);
+        let relative = if rel_prefix.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
         // Only tracked files are worth remembering: `mark_dirty_relative`
         // gates every event on `should_track`, so an untracked entry can
         // never produce output — it would only hold memory (a projects
@@ -155,6 +182,7 @@ struct WorkerState {
     baseline_attempts: u32,
     debounce_deadline: Option<Instant>,
     safety_deadline: Option<Instant>,
+    safety_scan_interval: Duration,
     on_event: EventFn,
     log_scan: Option<ScanLogFn>,
     on_ready: ReadyFn,
@@ -199,7 +227,7 @@ impl WorkerState {
         self.safety_deadline = Some(
             Instant::now()
                 + if self.baseline_complete {
-                    SAFETY_SCAN
+                    self.safety_scan_interval
                 } else {
                     BASELINE_RETRY
                 },
@@ -342,7 +370,7 @@ impl WorkerState {
         let before_dirty = self.dirty_relative.len();
         self.queue_full_tree_reconcile();
         self.log("safety", before_dirty, timer.elapsed().as_millis());
-        self.safety_deadline = Some(Instant::now() + SAFETY_SCAN);
+        self.safety_deadline = Some(Instant::now() + self.safety_scan_interval);
     }
 
     /// Takes the baseline again after a partial one. Files it could not see
@@ -389,7 +417,7 @@ impl WorkerState {
         }
 
         self.baseline_complete = true;
-        self.safety_deadline = Some(Instant::now() + SAFETY_SCAN);
+        self.safety_deadline = Some(Instant::now() + self.safety_scan_interval);
         self.report_ready();
     }
 
@@ -574,6 +602,7 @@ impl HybridFileWatcher {
                     baseline_attempts: 0,
                     debounce_deadline: None,
                     safety_deadline: None,
+                    safety_scan_interval: SAFETY_SCAN_FALLBACK,
                     on_event: Box::new(on_event),
                     log_scan,
                     on_ready,
@@ -611,9 +640,22 @@ impl HybridFileWatcher {
                                 },
                             )
                             .ok();
-                            if let Some(watcher) = created.as_mut() {
-                                let _ = watcher
-                                    .watch(Path::new(&state.root_path), RecursiveMode::Recursive);
+                            let mut os_watcher_active = false;
+                            if let Some(watcher) = created.as_mut()
+                                && watcher
+                                    .watch(Path::new(&state.root_path), RecursiveMode::Recursive)
+                                    .is_ok()
+                            {
+                                os_watcher_active = true;
+                            }
+                            state.safety_scan_interval = if os_watcher_active {
+                                SAFETY_SCAN_WITH_OS_WATCHER
+                            } else {
+                                SAFETY_SCAN_FALLBACK
+                            };
+                            if state.baseline_complete {
+                                state.safety_deadline =
+                                    Some(Instant::now() + state.safety_scan_interval);
                             }
                             os_watcher = created;
                             if state.baseline_complete {
@@ -741,6 +783,7 @@ mod tests {
             baseline_attempts: 0,
             debounce_deadline: None,
             safety_deadline: None,
+            safety_scan_interval: SAFETY_SCAN_FALLBACK,
             on_event: Box::new(move |event| {
                 seen.lock().unwrap().push(event.relative_path);
             }),

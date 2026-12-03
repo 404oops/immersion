@@ -12,7 +12,8 @@ English is the default and the fallback for an untranslated key. Adding a
 language requires another JSON file and an entry in `src/i18n.rs` to load and
 select it, plus a choice in both language dropdowns.
 
-The main window, settings, onboarding, version details, dialogs, save
-notifications, and macOS menus use these catalogs. Technical identifiers,
-file paths, project names, diagnostic activity logs, and backend messages keep
-their original text. See the [translation guide](../../../wiki/Translations.md).
+The main window, settings, onboarding, version details, Manage Versions pruner,
+context menus, dialogs, save notifications, and macOS/Linux menus use these
+catalogs. Technical identifiers, file paths, project names, diagnostic activity
+logs, and backend messages keep their original text. See the
+[translation guide](../../../wiki/Translations.md).

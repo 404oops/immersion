@@ -1,6 +1,6 @@
 # Translating Immersion
 
-Immersion has interface catalogs for English (`en`), Serbian in Cyrillic (`sr`), French (`fr`), Spanish (`es`), Greek (`el`), and German (`de`). Users can choose a language on the first onboarding screen or in **Settings → Language**. The choice is stored as `language` in the app settings and takes effect immediately.
+Immersion has interface catalogs for English (`en`), Serbian in Cyrillic (`sr`), French (`fr`), Spanish (`es`), Greek (`el`), and German (`de`). Users can choose a language on the first onboarding screen or in **Options → Language**. The choice is stored as `language` in the app settings and takes effect immediately.
 
 ## Edit a translation
 

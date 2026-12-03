@@ -2,7 +2,7 @@
 
 ## No projects were found
 
-Check that the folder contains a [supported project file](Supported-Projects.md) and that you chose the right layout. **Bundles** groups files in one folder as a project. **Files** shows each supported file separately, but skips folder-like projects such as `.logicx`. Select **Try Other Layout** during setup, or **Settings → Change Folder Layout** later. If projects still do not appear, check that Immersion can read the folder and look at the activity log in Settings.
+Check that the folder contains a [supported project file](Supported-Projects.md) and that you chose the right layout. **Bundles** groups files in one folder as a project. **Files** shows each supported file separately, but skips folder-like projects such as `.logicx`. Select **Try Other Layout** during setup, or **Options → Change Folder Layout** later. If projects still do not appear, check that Immersion can read the folder and look at the activity log in Options.
 
 ## A project appears but new versions do not
 
@@ -28,7 +28,7 @@ Immersion removed that version's quick copy to save space. You can still restore
 
 ## Can I remove or reset without losing history?
 
-Removing a folder tab stops Immersion from watching that folder, but does not delete its saved versions or folder settings. **Reset Configuration** clears app settings, the watched-folder list, and project notes. It also leaves saved versions and folder settings on disk, so adding the folder again can bring back its layout and tab name. **Delete** on a selected version permanently removes that version.
+Removing a folder tab stops Immersion from watching that folder, but does not delete its saved versions or folder settings. **Reset Configuration** clears app settings, the watched-folder list, and project notes. It also leaves saved versions and folder settings on disk, so adding the folder again can bring back its layout and tab name. **Delete** on a selected version (or pruning in **Manage Versions…**) permanently removes those saved versions. **Delete Project** from a project's right-click menu moves the project to the system Trash after confirmation.
 
 ## Where can I report a problem?
 

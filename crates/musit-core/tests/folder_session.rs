@@ -58,10 +58,24 @@ fn folder_session_survives_removal_and_re_adding() {
         "the folder becomes a tab"
     );
 
+    assert!(wait_for(&mut backend, Duration::from_secs(20), |backend| {
+        !backend.projects().is_empty()
+    }));
+    assert_eq!(
+        backend.project_root_path(0).unwrap(),
+        format!("{root}/Song Project")
+    );
+    assert_eq!(
+        backend.projects()[0].path,
+        root,
+        "displayed parent differs from the actionable project root"
+    );
+    assert!(!backend.show_tab_close_buttons());
+    backend.set_show_tab_close_buttons(true);
     backend.rename_projects_folder(0, "Late Night Beats");
     backend.set_theme_hue(212.0);
     // Saturation is app-wide, not the folder's: it goes to the app config.
-    backend.set_theme_saturation(0.6);
+    backend.set_theme_saturation(2.75);
     // The theme writes are debounced; shutdown flushes them.
     backend.flush_pending_persist();
 
@@ -77,6 +91,11 @@ fn folder_session_survives_removal_and_re_adding() {
         "name is saved in the folder"
     );
     assert_eq!(saved.hue, Some(212.0), "colour is saved in the folder");
+
+    let ready = backend.pause_folder_monitoring(&root);
+    ready
+        .recv_timeout(Duration::from_secs(20))
+        .expect("snapshot worker is idle before filesystem changes");
 
     // ---- Remove the tab: the folder is forgotten by the app ----
     backend.remove_projects_folder(0);
@@ -94,8 +113,12 @@ fn folder_session_survives_removal_and_re_adding() {
     );
     assert_eq!(
         backend.theme_saturation(),
-        0.6,
+        2.75,
         "saturation comes back from the app config"
+    );
+    assert!(
+        backend.show_tab_close_buttons(),
+        "close-button preference survives restart"
     );
     // A different colour is in play before the folder is re-added.
     backend.set_theme_hue(30.0);

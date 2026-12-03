@@ -26,6 +26,11 @@ fn wait_for(backend: &mut AppBackend, mut done: impl FnMut(&mut AppBackend) -> b
 
 #[test]
 fn loose_projects_in_one_folder_keep_their_own_selection_and_note() {
+    let fake_config = tempfile::tempdir().expect("temp config dir");
+    musit_core::project_registry::set_app_config_directory_override(Some(
+        fake_config.path().to_string_lossy().to_string(),
+    ));
+
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().to_string_lossy().to_string();
     fs::write(dir.path().join("Alpha.flp"), b"alpha v1").expect("write alpha");

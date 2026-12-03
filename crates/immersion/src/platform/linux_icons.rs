@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 
 /// `$XDG_DATA_HOME` then `$XDG_DATA_DIRS`, most specific first.
 fn data_dirs() -> Vec<PathBuf> {
@@ -294,7 +294,7 @@ fn current_theme_name() -> Option<String> {
 
 /// The current theme and everything it inherits, ending with hicolor as
 /// the spec requires. Loaded once: the app caches icons per extension too.
-static THEMES: Lazy<Vec<Theme>> = Lazy::new(|| {
+static THEMES: LazyLock<Vec<Theme>> = LazyLock::new(|| {
     let mut names: Vec<String> = Vec::new();
     let mut themes = Vec::new();
     // Depth-first, so each theme's parents follow it in the listed order.

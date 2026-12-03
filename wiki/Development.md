@@ -112,3 +112,28 @@ native end-to-end testing before release.
 ## Contributing
 
 Open an [issue](https://github.com/404oops/immersion/issues) with a reproducible bug or a focused feature proposal. For code changes, keep platform differences explicit, run formatting and relevant tests, and explain any change to the `.musit` data format or restore behavior. Documentation for the GitHub Wiki is authored in this repository's `wiki/` directory. Code is licensed under [GPLv3](https://github.com/404oops/immersion/blob/main/LICENSE).
+
+### Vampir 0.4 integration
+
+Right-click folder tabs, project rows, and version nodes for their available actions,
+including **Manage Versions…** (the side-by-side version pruner) on projects and versions.
+**Options** (formerly Settings) also includes a **Global version pruner** to trim older
+versions across all watched folders.
+Folder-tab close buttons are hidden by default and can be enabled in Options.
+Options and Manage Versions close when clicking outside their modal panels.
+Project deletion moves files to the system Trash after confirmation. In Bundles
+layout this moves the project directory; in Files layout it moves only the selected
+project file, preserving sibling projects and shared history. Folder-tab Delete
+stops monitoring the folder and preserves its files.
+
+Filesystem deletion uses the `trash` crate (MIT). Snapshot work is drained on the
+background worker before moving files, then the affected folder is rediscovered.
+
+The workspace uses `vampir` 0.4.2 and pins Vampir's GPUI 0.3 patches together,
+including its macOS startup deadlock fix. No command bar is enabled. See the
+[Vampir 0.4 release notes](https://blog.404oops.com/vampir-0-4).
+
+Graph paint geometry is shared across frames using dense node indices and rebuilt
+during graph layout, with viewport culling and modal occlusion culling behind the
+opaque Settings panel. Ancestor highlighting uses a cached bitset rather than
+repeatedly scanning the full graph.

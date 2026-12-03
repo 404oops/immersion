@@ -7,11 +7,11 @@ use crate::path_cleanup::{
     relative_file_path,
 };
 use crate::project_config::{self, ProjectConfig};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
@@ -136,8 +136,9 @@ fn register_marker_project(root_folder: &str, marker_file: &EntryInfo, state: &m
         .insert(name, marker_file.clone());
 }
 
-static VERSION_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:^|[ _-])v(\d+)(?:$|[ _.-])").expect("version regex is valid"));
+static VERSION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[ _-])v(\d+)(?:$|[ _.-])").expect("version regex is valid")
+});
 
 fn extract_version_number(file_name_str: &str) -> i32 {
     let stem = complete_base_name(file_name_str);

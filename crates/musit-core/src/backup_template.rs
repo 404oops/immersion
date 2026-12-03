@@ -10,10 +10,9 @@
 //!   `?`  matches one non-'/' character
 
 use crate::path_cleanup::parent_path;
-use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::RegexSet;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProjectKind {
@@ -227,7 +226,7 @@ macro_rules! tpl {
     };
 }
 
-static TEMPLATES: Lazy<Vec<BackupTemplate>> = Lazy::new(|| {
+static TEMPLATES: LazyLock<Vec<BackupTemplate>> = LazyLock::new(|| {
     use BackupCategory as C;
     use ProjectKind as K;
     const NONE: [&str; 0] = [];
@@ -829,7 +828,7 @@ pub fn all() -> &'static [BackupTemplate] {
     &TEMPLATES
 }
 
-static GLOBALLY_EXCLUDED_EXTENSIONS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
+static GLOBALLY_EXCLUDED_EXTENSIONS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
         // Audio
         "wav", "aif", "aiff", "aifc", "mp3", "flac", "ogg", "m4a", "wma", "aac",
@@ -858,8 +857,8 @@ fn base_name_of(lower_path: &str) -> &str {
     }
 }
 
-fn compile_pattern(pattern: &str) -> Regex {
-    let mut regex = String::from("^");
+fn glob_to_regex_source(pattern: &str) -> String {
+    let mut regex = String::from("(?i)^");
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -879,24 +878,67 @@ fn compile_pattern(pattern: &str) -> Regex {
         i += 1;
     }
     regex.push('$');
-    Regex::new(&format!("(?i){regex}")).expect("glob-derived regex is always valid")
+    regex
 }
 
-static PATTERN_CACHE: Lazy<Mutex<HashMap<&'static str, Regex>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static EXCLUDE_REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    let patterns = all()
+        .iter()
+        .flat_map(|tpl| tpl.exclude_patterns.iter())
+        .map(|pattern| glob_to_regex_source(pattern));
+    RegexSet::new(patterns).expect("exclude glob regexes are valid")
+});
 
-fn matches_any_pattern(normalized_lower_path: &str, patterns: &[&'static str]) -> bool {
-    let mut cache = PATTERN_CACHE.lock().expect("pattern cache poisoned");
-    for pattern in patterns {
-        let regex = cache
-            .entry(pattern)
-            .or_insert_with(|| compile_pattern(pattern));
-        if regex.is_match(normalized_lower_path) {
-            return true;
+static INCLUDE_REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    let patterns = all()
+        .iter()
+        .flat_map(|tpl| tpl.include_patterns.iter())
+        .map(|pattern| glob_to_regex_source(pattern));
+    RegexSet::new(patterns).expect("include glob regexes are valid")
+});
+
+struct TemplateLookup {
+    marker_base_to_kind: HashMap<String, ProjectKind>,
+    marker_path_to_kind: HashMap<String, ProjectKind>,
+    extension_to_kind: HashMap<String, ProjectKind>,
+    non_bundle_extensions: HashSet<&'static str>,
+    bundle_suffixes: Vec<String>,
+}
+
+static TEMPLATE_LOOKUP: LazyLock<TemplateLookup> = LazyLock::new(|| {
+    let mut marker_base_to_kind = HashMap::new();
+    let mut marker_path_to_kind = HashMap::new();
+    let mut extension_to_kind = HashMap::new();
+    let mut non_bundle_extensions = HashSet::new();
+    let mut bundle_suffixes = Vec::new();
+
+    for tpl in all() {
+        for marker in tpl.project_root_markers {
+            let norm = normalize_lower(marker);
+            let base = base_name_of(&norm).to_string();
+            marker_base_to_kind.entry(base).or_insert(tpl.kind);
+            marker_path_to_kind.entry(norm).or_insert(tpl.kind);
+        }
+        for extension in tpl.project_file_extensions {
+            extension_to_kind
+                .entry(extension.to_lowercase())
+                .or_insert(tpl.kind);
+            if tpl.project_file_is_bundle {
+                bundle_suffixes.push(format!(".{}", extension.to_lowercase()));
+            } else {
+                non_bundle_extensions.insert(*extension);
+            }
         }
     }
-    false
-}
+
+    TemplateLookup {
+        marker_base_to_kind,
+        marker_path_to_kind,
+        extension_to_kind,
+        non_bundle_extensions,
+        bundle_suffixes,
+    }
+});
 
 fn normalize_lower(relative_path: &str) -> String {
     relative_path.replace('\\', "/").to_lowercase()
@@ -915,14 +957,23 @@ pub fn kind_for_file_name(file_name: &str) -> ProjectKind {
     let lower_name = file_name.to_lowercase();
     let base_name = base_name_of(&lower_name);
 
+    if let Some(&kind) = TEMPLATE_LOOKUP.marker_base_to_kind.get(base_name) {
+        return kind;
+    }
+    let ext = extension_of(base_name);
+    if !ext.is_empty()
+        && let Some(&kind) = TEMPLATE_LOOKUP.extension_to_kind.get(ext)
+    {
+        return kind;
+    }
+    // Multi-dot extensions (if any) fall back to suffix matching only when needed.
     for tpl in all() {
-        for marker in tpl.project_root_markers {
-            if base_name == base_name_of(&normalize_lower(marker)) {
-                return tpl.kind;
-            }
-        }
         for extension in tpl.project_file_extensions {
-            if lower_name.ends_with(&format!(".{extension}")) {
+            if extension.contains('.')
+                && lower_name.len() > extension.len()
+                && lower_name.ends_with(extension)
+                && lower_name.as_bytes()[lower_name.len() - extension.len() - 1] == b'.'
+            {
                 return tpl.kind;
             }
         }
@@ -932,14 +983,11 @@ pub fn kind_for_file_name(file_name: &str) -> ProjectKind {
 
 pub fn kind_for_root_marker_path(relative_path: &str) -> ProjectKind {
     let normalized = normalize_lower(relative_path);
-    for tpl in all() {
-        for marker in tpl.project_root_markers {
-            if normalized == normalize_lower(marker) {
-                return tpl.kind;
-            }
-        }
-    }
-    ProjectKind::Unknown
+    TEMPLATE_LOOKUP
+        .marker_path_to_kind
+        .get(&normalized)
+        .copied()
+        .unwrap_or(ProjectKind::Unknown)
 }
 
 /// Given a marker pattern (e.g. "ProjectSettings/ProjectVersion.txt") and the
@@ -980,53 +1028,32 @@ pub fn should_track_path(relative_path: &str) -> bool {
 
     let normalized = normalize_lower(relative_path);
 
-    if GLOBALLY_EXCLUDED_EXTENSIONS.contains(extension_of(&normalized)) {
+    let extension = extension_of(&normalized);
+    if GLOBALLY_EXCLUDED_EXTENSIONS.contains(extension) {
         return false;
     }
 
-    for tpl in all() {
-        if matches_any_pattern(&normalized, tpl.exclude_patterns) {
-            return false;
-        }
+    if EXCLUDE_REGEX_SET.is_match(&normalized) {
+        return false;
     }
 
     let base_name = base_name_of(&normalized);
-    for tpl in all() {
-        for marker in tpl.project_root_markers {
-            if base_name == base_name_of(&normalize_lower(marker)) {
-                return true;
-            }
-        }
+    if TEMPLATE_LOOKUP.marker_base_to_kind.contains_key(base_name) {
+        return true;
     }
 
-    let extension = extension_of(&normalized);
-    for tpl in all() {
-        if !tpl.project_file_is_bundle && tpl.project_file_extensions.contains(&extension) {
-            return true;
-        }
+    if TEMPLATE_LOOKUP.non_bundle_extensions.contains(extension) {
+        return true;
     }
 
-    for tpl in all() {
-        if matches_any_pattern(&normalized, tpl.include_patterns) {
-            return true;
-        }
-    }
-
-    false
+    INCLUDE_REGEX_SET.is_match(&normalized)
 }
 
 /// Maps a tracked path to its artifact id: the bundle root when the path is
 /// inside a directory bundle (e.g. "Song.logicx/…" -> "Song.logicx"),
 /// otherwise the path itself.
 pub fn artifact_for_path(relative_path: &str) -> String {
-    let mut bundle_suffixes: Vec<String> = Vec::new();
-    for tpl in all() {
-        if tpl.project_file_is_bundle {
-            for extension in tpl.project_file_extensions {
-                bundle_suffixes.push(format!(".{extension}"));
-            }
-        }
-    }
+    let bundle_suffixes = &TEMPLATE_LOOKUP.bundle_suffixes;
 
     // Walk segments of the original string and lowercase per segment:
     // lowercasing can change byte length (e.g. 'İ' 2->3 bytes), so indices
@@ -1038,7 +1065,7 @@ pub fn artifact_for_path(relative_path: &str) -> String {
             continue;
         }
         let segment = relative_path[segment_start..i].to_lowercase();
-        for suffix in &bundle_suffixes {
+        for suffix in bundle_suffixes {
             if segment.ends_with(suffix.as_str()) {
                 return relative_path[..i].to_string();
             }

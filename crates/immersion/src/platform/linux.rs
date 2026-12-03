@@ -78,7 +78,7 @@ impl ksni::Tray for ImmersionTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         vec![
             StandardItem {
-                label: "Open Immersion".into(),
+                label: crate::i18n::tr("menu.open_immersion").into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(Command::Open);
                 }),
@@ -86,7 +86,7 @@ impl ksni::Tray for ImmersionTray {
             }
             .into(),
             StandardItem {
-                label: "Quit Immersion".into(),
+                label: crate::i18n::tr("menu.quit_immersion").into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(Command::Quit);
                 }),
