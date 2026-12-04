@@ -760,6 +760,7 @@ mod tests {
     }
 
     /// A worker that records what it reports instead of sending it.
+    #[cfg(unix)]
     fn recording_worker() -> (
         WorkerState,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
