@@ -166,8 +166,5 @@ pub fn status_item_available() -> bool {
     cfg!(target_os = "macos")
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn poll_status_item() {}
-
 #[cfg(not(target_os = "macos"))]
 pub fn set_dock_icon_if_unbundled() {}

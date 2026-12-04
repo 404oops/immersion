@@ -10,7 +10,6 @@ serde_json.workspace = true
 sha2.workspace = true
 flate2.workspace = true
 regex.workspace = true
-once_cell.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 notify.workspace = true

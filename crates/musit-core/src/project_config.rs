@@ -3,10 +3,10 @@
 
 use crate::backup_template;
 use crate::path_cleanup::{clean_path, join_path};
-use once_cell::sync::Lazy;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
-static IGNORED_DIRECTORIES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
+static IGNORED_DIRECTORIES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
         ".musit",
         ".git",

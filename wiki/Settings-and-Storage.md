@@ -1,18 +1,23 @@
 # Settings, storage, and background behavior
 
-Open **Settings** from the main window. If you change a folder's Bundles or Files setting, Immersion scans that folder again.
+Open **Options** from the main window. Click outside the panel or press **Escape** to close it. If you change a folder's Bundles or Files setting, Immersion scans that folder again.
 
-| Setting | What it does |
+| Option | What it does |
 | --- | --- |
+| **Language** | Choose the interface language (English, Serbian Cyrillic, French, Spanish, Greek, or German). Takes effect immediately. |
 | **Projects folder** | Shows the folder selected now. You can add more folders and Immersion will watch them all. |
 | **Folder layout** | Choose **Bundles** or **Files** for this folder. Immersion saves the choice in `.immersion/settings.json` inside it. |
 | **Launch at login** | Starts Immersion when you sign in, where available. On macOS 13 or later, you may need to allow the packaged app in System Settings. On Linux, this adds a startup entry. This setting is unavailable in the Flatpak build. |
+| **Automatic updates** | Check for and download signed stable updates automatically on Windows and writable macOS app bundles. Prepared updates may still install when Immersion closes. |
 | **Default sort mode** | Show projects by **Name** or **Last Opened**. Last Opened uses the time you opened a project through Immersion since starting the app. Otherwise, it uses when the main file last changed. |
 | **Activity log level** | **Info** shows normal activity. **Debug** adds details about scanning, file changes, and saved versions. |
 | **Snapshot retention** | Keep fast copies of the 1–50 most recent versions per file; default 5. Older versions still have compressed copies. |
 | **Save notifications** | Show a notification after a new version is saved on macOS or Linux, if the desktop permits it. On macOS, use the packaged app. Windows does not currently show these notifications. |
+| **Show folder tab close buttons** | Show or hide close buttons directly on folder tabs (hidden by default; right-click a tab and choose **Delete** to remove it at any time). |
 | **Appearance** | Follow the system, use Light, or use Dark. |
 | **Theme hue / saturation** | Adjust the app's accent color. |
+| **Storage saver** | Automatically prune older saved versions after each save using the keep limit below, always protecting the current version. |
+| **Global version pruner** | Preview estimated space freed and permanently trim older saved versions across all watched folders, keeping the newest backups and the current version for each project. Also shows current backup storage used and total space saved by pruning. |
 | **Export Activity Log** | Save the full log to a file for troubleshooting. |
 | **Reset Configuration** | Clears app settings, the list of watched folders, and project notes. It does not delete `.musit` version history. |
 

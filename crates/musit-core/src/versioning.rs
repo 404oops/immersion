@@ -76,6 +76,8 @@ pub enum Job {
         folder_root: String,
     },
     DropAll,
+    /// Acknowledge completion of all previously queued work.
+    Barrier(Sender<()>),
 }
 
 /// What the thread reports back.
@@ -251,6 +253,9 @@ impl State {
                         self.roots.remove(&key);
                         self.folders.remove(&key);
                     }
+                }
+                Job::Barrier(done) => {
+                    let _ = done.send(());
                 }
                 Job::DropAll => {
                     self.services.clear();

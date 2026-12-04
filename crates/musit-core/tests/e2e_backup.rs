@@ -457,7 +457,7 @@ fn e2e_backup() {
         "layout: rapid switch back to Bundles still discovers projects"
     );
 
-    let file_url = format!("file://{projects_root}");
+    let file_url = format!("file:///{}", projects_root.trim_start_matches('/'));
     backend.confirm_projects_folder(&file_url, "Files");
     backend.confirm_projects_folder(&file_url, "Bundles");
     assert!(

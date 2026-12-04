@@ -5,7 +5,7 @@
 use chrono::{Datelike, Local, NaiveDateTime};
 use gpui::{
     Context, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, SharedString, TextRun,
-    Window, canvas, div, font, img, prelude::*, px, relative, uniform_list,
+    Window, canvas, div, img, prelude::*, px, relative, uniform_list,
 };
 
 use crate::app::{ConfirmAction, ConfirmState, GRAPH_PANE_MIN, LIST_PANE_MIN, RootView};
@@ -27,8 +27,8 @@ const TAB_HEIGHT: f32 = CONTROL_HEIGHT;
 /// themselves (both drag handles are exactly this thick).
 const PANE_GAP: f32 = 12.0;
 
-fn ui_text_width(window: &Window, text: &str, size: f32, weight: FontWeight) -> f32 {
-    let mut face = font(vampir::ui_font());
+pub(crate) fn ui_text_width(window: &Window, text: &str, size: f32, weight: FontWeight) -> f32 {
+    let mut face = vampir::ui_font_face();
     face.weight = weight;
     let run = TextRun {
         len: text.len(),
@@ -38,7 +38,7 @@ fn ui_text_width(window: &Window, text: &str, size: f32, weight: FontWeight) -> 
     f32::from(
         window
             .text_system()
-            .shape_line(text.into(), px(size), &[run], None)
+            .shape_line(text.into(), px(size), &[run])
             .width(),
     )
 }
@@ -68,7 +68,7 @@ fn kind_monogram(kind: &str) -> String {
 
 /// "2026-09-02 00:52:09" as "Sep 2", or "Sep 2, 2025" outside the current
 /// year; anything unparseable is shown as is.
-fn short_date(stamp: &str) -> String {
+fn short_date(stamp: &str, current_year: i32) -> String {
     let Ok(when) = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S") else {
         return stamp.to_string();
     };
@@ -84,13 +84,13 @@ fn short_date(stamp: &str) -> String {
         } else {
             when.day().to_string()
         };
-        return if when.year() == Local::now().year() {
+        return if when.year() == current_year {
             format!("{day} {month}")
         } else {
             format!("{day} {month} {}", when.year())
         };
     }
-    if when.year() == Local::now().year() {
+    if when.year() == current_year {
         when.format("%b %-d").to_string()
     } else {
         when.format("%b %-d, %Y").to_string()
@@ -155,9 +155,11 @@ impl RootView {
                     .child(self.render_add_folder_button(cx))
                     .child(
                         // Tab height, so the three header controls line up on
-                        // both edges instead of stepping.
+                        // both edges instead of stepping. Size naturally with a
+                        // minimum width so wide translations ("Einstellungen",
+                        // "Подешавања") keep full horizontal padding.
                         div()
-                            .w(px(92.0))
+                            .min_w(px(92.0))
                             .h(px(TAB_HEIGHT))
                             .flex_none()
                             .child(panel_button(
@@ -251,7 +253,7 @@ impl RootView {
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
-                                    .child(self.render_graph_panel(cx)),
+                                    .child(self.render_graph_panel(window, cx)),
                             ),
                     )
                     // Split handle: same gap as the list|graph one, so the
@@ -305,7 +307,7 @@ impl RootView {
                 }
                 // Close (stop watching the folder; history stays on disk) is
                 // offered on the active tab only.
-                if index == active {
+                if index == active && self.backend.show_tab_close_buttons() {
                     tab = tab.closable();
                 }
                 tab
@@ -371,6 +373,21 @@ impl RootView {
                     let focus = this.tab_name_input.read(cx).focus_handle.clone();
                     window.focus(&focus, cx);
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    if let Some(index) = this.controls.tab_at(FOLDER_TABS, event.position)
+                        && let Some(folder) = this.backend.folder_tabs().get(index)
+                    {
+                        this.show_context_menu(
+                            crate::ui::context_menus::Target::Folder(folder.path.clone()),
+                            event.position,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
                 }),
             )
             .child(tab_bar(
@@ -496,25 +513,30 @@ impl RootView {
         let project_count = self.backend.projects().len();
         let has_projects = project_count > 0;
         let is_scanning = self.backend.is_scanning_projects();
-        let sort_options = vec![
-            tr("sort.name").to_string(),
-            tr("sort.last_opened").to_string(),
-        ];
         let sort_index = if self.backend.sort_mode() == "Last Opened" {
             1
         } else {
             0
         };
-        // The pop-up list uses the button's width, so size it for the longest
-        // translated option rather than only the currently selected one.
-        let natural_combo_width = sort_options
-            .iter()
-            .map(|option| ui_text_width(window, option, 12.5, FontWeight::NORMAL))
-            .fold(0.0_f32, f32::max)
-            + 44.0; // text padding, chevron, and a little breathing room
-        let title_width = ui_text_width(window, tr("main.projects"), 13.0, FontWeight::SEMIBOLD)
+        // Use cached language-dependent header widths and option lists instead
+        // of shaping text or reallocating Strings on every single frame.
+        let (natural_combo_width, projects_title_width, sort_label_width, sort_options) = {
+            let metrics = self.ensure_ui_metrics(window);
+            (
+                metrics.sort_combo_width,
+                metrics.projects_title_width,
+                metrics.sort_label_width,
+                metrics.sort_options.clone(),
+            )
+        };
+        let count_digits = if has_projects {
+            project_count.checked_ilog10().unwrap_or(0) as f32 + 1.0
+        } else {
+            0.0
+        };
+        let title_width = projects_title_width
             + if has_projects {
-                6.0 + ui_text_width(window, &project_count.to_string(), 12.0, FontWeight::NORMAL)
+                6.0 + count_digits * 7.5
             } else {
                 0.0
             };
@@ -527,7 +549,6 @@ impl RootView {
         let combo_width = natural_combo_width
             .max(80.0)
             .min((header_width - title_width - 8.0).max(80.0));
-        let sort_label_width = ui_text_width(window, tr("main.sort_by"), 12.0, FontWeight::MEDIUM);
         let show_sort_label =
             title_width + 8.0 + sort_label_width + 8.0 + combo_width <= header_width;
 
@@ -624,17 +645,20 @@ impl RootView {
                                     theme.row_odd
                                 };
                                 let on_accent = theme.button_label;
-                                // Warm the icon cache for the rows about to be
-                                // built: one OS lookup per new extension.
-                                let files: Vec<String> = range
-                                    .clone()
-                                    .filter_map(|index| {
-                                        this.backend.projects().get(index).map(|p| p.file.clone())
-                                    })
-                                    .collect();
-                                for file in &files {
+                                // Warm the icon cache only for extensions not yet
+                                // seen (zero allocations once warmed).
+                                let mut uncached: Vec<String> = Vec::new();
+                                for index in range.clone() {
+                                    if let Some(project) = this.backend.projects().get(index)
+                                        && !this.has_cached_file_icon(&project.file)
+                                    {
+                                        uncached.push(project.file.clone());
+                                    }
+                                }
+                                for file in &uncached {
                                     this.file_icon(file);
                                 }
+                                let current_year = Local::now().year();
                                 range
                                     .map(|index| {
                                         let Some(project) = this.backend.projects().get(index)
@@ -689,7 +713,7 @@ impl RootView {
                                         let opened = if project.last_opened.is_empty() {
                                             String::new()
                                         } else {
-                                            short_date(&project.last_opened)
+                                            short_date(&project.last_opened, current_year)
                                         };
                                         div()
                                             .h(px(PROJECT_ROW_PITCH))
@@ -718,6 +742,14 @@ impl RootView {
                                                     .items_center()
                                                     .gap(px(10.0))
                                                     .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                                        if let Some(project) = this.backend.projects().get(index) {
+                                                            let target = crate::ui::context_menus::Target::Project { path: this.backend.project_root_path(index as i32).unwrap_or_default().to_string(), file: project.file.clone() };
+                                                            this.select_project(index as i32, cx);
+                                                            this.show_context_menu(target, event.position, cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                    }))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(

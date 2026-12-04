@@ -55,7 +55,7 @@ impl RootView {
             .justify_center()
             .child(
                 div()
-                    .w(px(560.0))
+                    .w(px(600.0))
                     .rounded(px(MODAL_PANEL_RADIUS))
                     .bg(theme.panel_surface)
                     .border_1()
@@ -89,7 +89,7 @@ impl RootView {
                         "onboarding-language",
                         crate::i18n::language_index(self.backend.language()),
                         &crate::i18n::LANGUAGE_NAMES.map(str::to_string),
-                        Some(180.0),
+                        Some(210.0),
                         cx,
                         |this, index, _window, cx| {
                             this.set_language(crate::i18n::LANGUAGES[index], cx)
@@ -97,17 +97,27 @@ impl RootView {
                     )),
             )
             .child(wizard_text(theme, tr("onboarding.welcome.prompt")))
-            .child(div().h(px(30.0)).w(px(240.0)).child(panel_button(
-                "onboarding-choose-folder",
-                tr("onboarding.choose_folder"),
-                ButtonVariant::Primary,
-                true,
-                theme,
-                cx,
-                |this, _w, cx| {
-                    this.prompt_for_onboarding_folder(cx);
-                },
-            )))
+            .child(
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .min_w(px(220.0))
+                            .flex_none()
+                            .child(panel_button(
+                                "onboarding-choose-folder",
+                                tr("onboarding.choose_folder"),
+                                ButtonVariant::Primary,
+                                true,
+                                theme,
+                                cx,
+                                |this, _w, cx| {
+                                    this.prompt_for_onboarding_folder(cx);
+                                },
+                            )),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -146,35 +156,48 @@ impl RootView {
                 div()
                     .flex()
                     .gap(px(10.0))
-                    .child(div().h(px(30.0)).w(px(120.0)).child(panel_button(
-                        "onboarding-layout-back",
-                        tr("onboarding.back"),
-                        ButtonVariant::Soft,
-                        true,
-                        theme,
-                        cx,
-                        |this, _w, cx| {
-                            this.onboarding = Some(OnboardingStep::Welcome);
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .min_w(px(110.0))
+                            .flex_none()
+                            .child(panel_button(
+                                "onboarding-layout-back",
+                                tr("onboarding.back"),
+                                ButtonVariant::Soft,
+                                true,
+                                theme,
+                                cx,
+                                |this, _w, cx| {
+                                    this.onboarding = Some(OnboardingStep::Welcome);
+                                    cx.notify();
+                                },
+                            )),
+                    )
                     .child(div().flex_1())
-                    .child(div().h(px(30.0)).w(px(140.0)).child(panel_button(
-                        "onboarding-layout-continue",
-                        tr("onboarding.continue"),
-                        ButtonVariant::Primary,
-                        true,
-                        theme,
-                        cx,
-                        move |this, _w, cx| {
-                            let layout = LAYOUTS[this.onboarding_layout.min(LAYOUTS.len() - 1)];
-                            this.backend.add_projects_folder(&folder, layout);
-                            this.onboarding = Some(OnboardingStep::Scanning {
-                                folder: folder.clone(),
-                            });
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .min_w(px(130.0))
+                            .flex_none()
+                            .child(panel_button(
+                                "onboarding-layout-continue",
+                                tr("onboarding.continue"),
+                                ButtonVariant::Primary,
+                                true,
+                                theme,
+                                cx,
+                                move |this, _w, cx| {
+                                    let layout =
+                                        LAYOUTS[this.onboarding_layout.min(LAYOUTS.len() - 1)];
+                                    this.backend.add_projects_folder(&folder, layout);
+                                    this.onboarding = Some(OnboardingStep::Scanning {
+                                        folder: folder.clone(),
+                                    });
+                                    cx.notify();
+                                },
+                            )),
+                    ),
             )
             .into_any_element()
     }

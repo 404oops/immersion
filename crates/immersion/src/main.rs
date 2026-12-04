@@ -8,6 +8,7 @@ mod ui;
 mod updater;
 
 use std::cell::{Cell, RefCell};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use gpui::{
@@ -29,7 +30,7 @@ pub(crate) const LINUX_APP_ID: &str = "io.github._404oops.immersion";
 const LINUX_ICON: vampir::AppIcon =
     vampir::AppIcon::png(include_bytes!("../assets/icons/window-linux.png"));
 
-actions!(immersion, [Quit, Hide, HideOthers, ShowAll]);
+actions!(immersion, [Quit, CloseWindow, Hide, HideOthers, ShowAll]);
 
 #[cfg(target_os = "macos")]
 fn set_localized_menus(cx: &App) {
@@ -53,8 +54,46 @@ fn set_localized_menus(cx: &App) {
             OsMenuItem::os_action(tr("menu.paste"), ti::Paste, OsAction::Paste),
             OsMenuItem::os_action(tr("menu.select_all"), ti::SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new(tr("menu.window")).items(Vec::<OsMenuItem>::new()),
+        Menu::new(tr("menu.window")).items([OsMenuItem::action(tr("common.close"), CloseWindow)]),
     ]);
+}
+
+/// Closes or hides the main window, matching the platform's close-button
+/// behavior (hides to the menu bar/tray where available, otherwise quits).
+/// Non-destructively dismisses any open modals/dialogs so reopening the window
+/// always returns to a clean main view. Returns whether the OS window should
+/// proceed with closing.
+fn close_or_hide_main_window(cx: &mut App) -> bool {
+    MAIN_WINDOW.with(|slot| {
+        if let Some(handle) = slot.borrow().as_ref()
+            && let Ok(entity) = handle.entity(cx)
+        {
+            entity.update(cx, |view, cx| view.dismiss_transient_overlays(cx));
+        }
+    });
+    if cfg!(target_os = "macos") {
+        // Order the window out (animated) rather than hiding the whole app:
+        // an app-hidden window comes back with no animation at all.
+        if !platform::hide_main_window() {
+            cx.hide();
+        }
+        platform::set_background_agent_mode(true);
+        APP_HIDDEN.with(|hidden| hidden.set(true));
+        false
+    } else if cfg!(target_os = "linux") && platform::status_item_available() {
+        if !platform::hide_main_window() {
+            MAIN_WINDOW.with(|slot| {
+                if let Some(handle) = slot.borrow().as_ref() {
+                    let _ = handle.update(cx, |_view, win, _cx| win.minimize_window());
+                }
+            });
+        }
+        APP_HIDDEN.with(|hidden| hidden.set(true));
+        false
+    } else {
+        cx.quit();
+        true
+    }
 }
 
 thread_local! {
@@ -64,6 +103,10 @@ thread_local! {
     // Whether a Linux login launch is still waiting to withdraw the window.
     #[cfg(target_os = "linux")]
     static LOGIN_HIDE_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_window_hidden() -> bool {
+    APP_HIDDEN.with(|hidden| hidden.get())
 }
 
 /// Brings the main window back: leaves background-agent mode, activates the
@@ -77,6 +120,15 @@ fn present_main_window(cx: &mut App) {
     APP_HIDDEN.with(|hidden| hidden.set(false));
     #[cfg(target_os = "linux")]
     LOGIN_HIDE_PENDING.with(|pending| pending.set(false));
+    MAIN_WINDOW.with(|window| {
+        if let Some(handle) = window.borrow().as_ref()
+            && let Ok(entity) = handle.entity(cx)
+        {
+            entity.update(cx, |view, cx| {
+                view.pump(cx);
+            });
+        }
+    });
     cx.activate(true);
     // Linux only maps the window here; GPUI's activation raises it.
     if !platform::show_main_window() || cfg!(target_os = "linux") {
@@ -84,7 +136,7 @@ fn present_main_window(cx: &mut App) {
             if let Some(handle) = window.borrow().as_ref() {
                 handle
                     .update(cx, |_view, win, _cx| {
-                        win.activate_window();
+                        win.activate();
                     })
                     .ok();
             }
@@ -155,8 +207,12 @@ fn main() {
                 Some("TextInput"),
             ),
             KeyBinding::new("secondary-q", Quit, None),
+            KeyBinding::new("secondary-w", CloseWindow, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &CloseWindow, cx| {
+            close_or_hide_main_window(cx);
+        });
 
         #[cfg(target_os = "macos")]
         {
@@ -220,28 +276,7 @@ fn main() {
         // if that fails.
         window
             .update(cx, |_view, win, cx| {
-                win.on_window_should_close(cx, |_win, cx| {
-                    if cfg!(target_os = "macos") {
-                        // Order the window out (animated) rather than hiding
-                        // the whole app: an app-hidden window comes back with
-                        // no animation at all.
-                        if !platform::hide_main_window() {
-                            cx.hide();
-                        }
-                        platform::set_background_agent_mode(true);
-                        APP_HIDDEN.with(|hidden| hidden.set(true));
-                        false
-                    } else if cfg!(target_os = "linux") && platform::status_item_available() {
-                        if !platform::hide_main_window() {
-                            _win.minimize_window();
-                        }
-                        APP_HIDDEN.with(|hidden| hidden.set(true));
-                        false
-                    } else {
-                        cx.quit();
-                        true
-                    }
-                });
+                win.on_window_should_close(cx, |_win, cx| close_or_hide_main_window(cx));
             })
             .ok();
 
@@ -275,16 +310,32 @@ fn main() {
             }));
         }
 
-        // Raise requests from secondary instances.
+        // Raise requests from secondary instances: wait on the channel off
+        // the main thread so idle wakeups stay at zero.
+        cx.spawn(async move |cx| {
+            let mut rx = raise_rx;
+            loop {
+                let next = cx
+                    .background_executor()
+                    .spawn(async move { rx.recv().ok().map(|()| rx) })
+                    .await;
+                let Some(returned) = next else {
+                    break;
+                };
+                rx = returned;
+                cx.update(present_main_window);
+            }
+        })
+        .detach();
+
+        // Linux system-tray commands arrive on a channel owned by ksni.
+        #[cfg(target_os = "linux")]
         cx.spawn(async move |cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))
                     .await;
                 platform::poll_status_item();
-                if raise_rx.try_recv().is_ok() {
-                    cx.update(present_main_window);
-                }
             }
         })
         .detach();

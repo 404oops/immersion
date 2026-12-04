@@ -23,8 +23,9 @@ use objc2_user_notifications::{
 
 /// Menu bar template icon.
 const MENUBAR_ICON: &[u8] = include_bytes!("../../assets/icons/menubar.png");
-/// App icon for the Dock when running unbundled.
-const APP_ICON: &[u8] = include_bytes!("../../assets/icons/app.png");
+/// App icon for the Dock when running unbundled (256px — crisp at 2x without
+/// decoding a 2048pt / 64 MiB Retina backing store).
+const APP_ICON: &[u8] = include_bytes!("../../assets/icons/window-linux.png");
 
 thread_local! {
     static OPEN_CALLBACK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
@@ -533,8 +534,21 @@ pub fn file_type_icon_png(extension: &str, size_px: usize) -> Option<Vec<u8>> {
         return None;
     }
     let icon = render_type_icon_png(extension, size_px)?;
-    let generic = render_type_icon_png("immersion-unclaimed-type-probe", size_px)?;
-    if icon == generic { None } else { Some(icon) }
+    thread_local! {
+        static GENERIC_ICON: RefCell<Option<(usize, Vec<u8>)>> = const { RefCell::new(None) };
+    }
+    let matches_generic = GENERIC_ICON.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_none_or(|(cached_size, _)| *cached_size != size_px)
+        {
+            let rendered = render_type_icon_png("immersion-unclaimed-type-probe", size_px)?;
+            *slot = Some((size_px, rendered));
+        }
+        Some(slot.as_ref().unwrap().1 == icon)
+    })?;
+    if matches_generic { None } else { Some(icon) }
 }
 
 fn render_type_icon_png(extension: &str, size_px: usize) -> Option<Vec<u8>> {

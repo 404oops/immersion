@@ -4,7 +4,7 @@
 
 use gpui::{
     Context, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, PathBuilder, Rgba,
-    SharedString, Window, canvas, div, fill, img, point, prelude::*, px, size,
+    SharedString, Window, canvas, div, img, point, prelude::*, px, size,
 };
 
 use crate::app::RootView;
@@ -19,14 +19,84 @@ use crate::ui::lighting;
 use crate::ui::modals::delete_version_confirm;
 use vampir::color::{WHITE, argb};
 
+use std::sync::LazyLock;
+
+static HOME_DIR: LazyLock<Option<String>> =
+    LazyLock::new(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()));
+
+pub(crate) struct PaintNode {
+    pub(crate) parent_index: Option<usize>,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) half_w: f32,
+    pub(crate) col: usize,
+}
+
+/// Geometry shared by successive paints; rebuilt only when the graph is laid out.
+/// Uses dense indices instead of duplicating ID strings across multiple maps.
+#[derive(Default)]
+pub(crate) struct GraphPaintData {
+    pub(crate) nodes: Vec<PaintNode>,
+    index_by_id: std::collections::HashMap<String, usize>,
+}
+
+impl GraphPaintData {
+    pub(crate) fn ancestors_mask(&self, version_id: &str) -> Vec<bool> {
+        let mut mask = vec![false; self.nodes.len()];
+        let Some(mut current) = self.index_by_id.get(version_id).copied() else {
+            return mask;
+        };
+        while current < mask.len() && !mask[current] {
+            mask[current] = true;
+            match self.nodes[current].parent_index {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn new(graph: &[GraphNode]) -> Self {
+        let mut index_by_id = std::collections::HashMap::with_capacity(graph.len());
+        for (index, node) in graph.iter().enumerate() {
+            index_by_id.insert(node.version.id.clone(), index);
+        }
+        let nodes = graph
+            .iter()
+            .map(|node| PaintNode {
+                parent_index: if node.parent_id.is_empty() {
+                    None
+                } else {
+                    index_by_id.get(&node.parent_id).copied()
+                },
+                x: node.x,
+                y: node.y,
+                half_w: node.half_w,
+                col: node.col,
+            })
+            .collect();
+        Self { nodes, index_by_id }
+    }
+}
+
 impl RootView {
-    pub(crate) fn render_graph_panel(&mut self, cx: &mut Context<RootView>) -> impl IntoElement {
+    pub(crate) fn render_graph_panel(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<RootView>,
+    ) -> impl IntoElement {
         // The pane may have been resized since the last layout.
         self.sync_graph_columns();
         let theme = self.theme;
         let graph_empty = self.vm_graph.is_empty();
         let (extent_w, extent_h) = self.vm_graph_extent;
         let zoom = self.graph_zoom;
+        let occluder = crate::ui::modals::settings_opaque_bounds(
+            self.settings_open,
+            self.settings_enter_at,
+            self.settings_exit_at,
+            window,
+        );
         // The content is at least viewport-sized (min_w_full/min_h_full below)
         // so the dotted grid covers the whole pane even when the graph is
         // small — taffy resolves those against this frame's container, unlike
@@ -34,29 +104,32 @@ impl RootView {
         let content_w = extent_w * zoom;
         let content_h = extent_h * zoom;
 
-        // Data for the paint closure.
-        // (id, parent id, centre x, centre y, half width, column).
-        let nodes: Vec<(String, String, f32, f32, f32, usize)> = self
-            .vm_graph
-            .iter()
-            .map(|node| {
-                (
-                    node.version.id.clone(),
-                    node.parent_id.clone(),
-                    node.x,
-                    node.y,
-                    node.half_w,
-                    node.col,
-                )
-            })
-            .collect();
-        let positions: std::collections::HashMap<String, (f32, f32, f32, usize)> = nodes
-            .iter()
-            .map(|(id, _, x, y, half_w, col)| (id.clone(), (*x, *y, *half_w, *col)))
-            .collect();
+        // Settings animation and slider drags repaint the background too.
+        // Share immutable geometry and cached ancestry mask instead of cloning
+        // every ID and rebuilding a map/set on every frame.
+        let graph_paint = self.graph_paint.clone();
         let pan_active = self.graph_pan.as_ref().is_some_and(|pan| pan.moved);
         let gutters = self.vm_graph_placement.gutters.clone();
-        let ancestors = self.ancestor_id_set(&self.vm_selected_id);
+        let ancestors = self.selected_ancestors();
+        // Viewport bounds in content coordinates for culling off-screen node
+        // elements when the graph is large.
+        let scroll_bounds = self.graph_scroll.bounds();
+        let scroll_offset = self.graph_scroll.offset();
+        let vp_w = f32::from(scroll_bounds.size.width);
+        let vp_h = f32::from(scroll_bounds.size.height);
+        let cull_rect = if vp_w > 1.0 && vp_h > 1.0 {
+            let margin = 200.0;
+            let left = -f32::from(scroll_offset.x) - margin;
+            let top = -f32::from(scroll_offset.y) - margin;
+            Some((
+                left,
+                top,
+                left + vp_w + 2.0 * margin,
+                top + vp_h + 2.0 * margin,
+            ))
+        } else {
+            None
+        };
 
         div()
             .flex_1()
@@ -202,6 +275,21 @@ impl RootView {
                                                     let visible_bottom = (f32::from(mask.bottom())
                                                         - f32::from(origin.y))
                                                     .min(height);
+                                                    // Opaque modal rectangle in canvas-local
+                                                    // coordinates, so dots/links hidden behind
+                                                    // the Settings panel are not painted.
+                                                    let occ = occluder.map(|rect| {
+                                                        (
+                                                            f32::from(rect.left())
+                                                                - f32::from(origin.x),
+                                                            f32::from(rect.top())
+                                                                - f32::from(origin.y),
+                                                            f32::from(rect.right())
+                                                                - f32::from(origin.x),
+                                                            f32::from(rect.bottom())
+                                                                - f32::from(origin.y),
+                                                        )
+                                                    });
                                                     // Only dots that fit whole: one clipped by the
                                                     // pane's edge would show as a half dot along
                                                     // the border.
@@ -216,7 +304,24 @@ impl RootView {
                                                             .ceil()
                                                             .max(0.0)
                                                             * grid_step;
+                                                        let x_in_occ = occ.is_some_and(
+                                                            |(ol, _, or, _)| {
+                                                                gx - dot_radius >= ol
+                                                                    && gx + dot_radius <= or
+                                                            },
+                                                        );
                                                         while gy + dot_radius <= visible_bottom {
+                                                            if x_in_occ
+                                                                && occ.is_some_and(
+                                                                    |(_, ot, _, ob)| {
+                                                                        gy - dot_radius >= ot
+                                                                            && gy + dot_radius <= ob
+                                                                    },
+                                                                )
+                                                            {
+                                                                gy += grid_step;
+                                                                continue;
+                                                            }
                                                             // Snapped in absolute window space, so
                                                             // the canvas's own fractional origin
                                                             // does not put every dot half a pixel
@@ -228,7 +333,7 @@ impl RootView {
                                                                 f32::from(origin.y) + gy - dot_radius,
                                                             ) / scale;
                                                             window.paint_quad(
-                                                                fill(
+                                                                gpui::PaintQuad::new(
                                                                     gpui::Bounds::new(
                                                                         point(px(left), px(top)),
                                                                         size(
@@ -236,8 +341,8 @@ impl RootView {
                                                                             px(dot_size),
                                                                         ),
                                                                     ),
-                                                                    grid_color,
                                                                 )
+                                                                .background(grid_color)
                                                                 .corner_radii(px(dot_radius)),
                                                             );
                                                             gy += grid_step;
@@ -245,33 +350,55 @@ impl RootView {
                                                         gx += grid_step;
                                                     }
 
-                                                    // Orthogonal parent->child links.
-                                                    for (id, parent_id, cx_, cy_, c_half, _) in
-                                                        &nodes
+                                                    // Orthogonal parent->child links (viewport-culled).
+                                                    for (index, node) in
+                                                        graph_paint.nodes.iter().enumerate()
                                                     {
-                                                        if parent_id.is_empty() {
-                                                            continue;
-                                                        }
-                                                        let Some((px_, py_, p_half, p_col)) =
-                                                            positions.get(parent_id)
+                                                        let Some(parent_index) = node.parent_index
                                                         else {
                                                             continue;
                                                         };
-                                                        let highlighted = ancestors
-                                                            .contains(parent_id)
-                                                            && ancestors.contains(id);
-                                                        let x1 = (px_ + p_half) * zoom;
-                                                        let y1 = *py_ * zoom;
-                                                        let x2 = (cx_ - c_half) * zoom;
-                                                        let y2 = *cy_ * zoom;
+                                                        let parent =
+                                                            &graph_paint.nodes[parent_index];
+                                                        let x1 = (parent.x + parent.half_w) * zoom;
+                                                        let y1 = parent.y * zoom;
+                                                        let x2 = (node.x - node.half_w) * zoom;
+                                                        let y2 = node.y * zoom;
                                                         // Descend through the column gutter, so a
                                                         // parent's trunk stays straight whatever
                                                         // widths its children have.
                                                         let mid_x = gutters
-                                                            .get(*p_col)
+                                                            .get(parent.col)
                                                             .copied()
-                                                            .unwrap_or((px_ + cx_) * 0.5)
+                                                            .unwrap_or((parent.x + node.x) * 0.5)
                                                             * zoom;
+
+                                                        let link_min_x = x1.min(x2).min(mid_x) - 12.0;
+                                                        let link_max_x = x1.max(x2).max(mid_x) + 12.0;
+                                                        let link_min_y = y1.min(y2) - 12.0;
+                                                        let link_max_y = y1.max(y2) + 12.0;
+                                                        if link_max_x < visible_left
+                                                            || link_min_x > visible_right
+                                                            || link_max_y < visible_top
+                                                            || link_min_y > visible_bottom
+                                                            || occ.is_some_and(|(ol, ot, or, ob)| {
+                                                                link_min_x >= ol
+                                                                    && link_max_x <= or
+                                                                    && link_min_y >= ot
+                                                                    && link_max_y <= ob
+                                                            })
+                                                        {
+                                                            continue;
+                                                        }
+
+                                                        let highlighted = ancestors
+                                                            .get(parent_index)
+                                                            .copied()
+                                                            .unwrap_or(false)
+                                                            && ancestors
+                                                                .get(index)
+                                                                .copied()
+                                                                .unwrap_or(false);
 
                                                         let stroke_width =
                                                             (if highlighted { 2.0 } else { 1.5 })
@@ -303,7 +430,7 @@ impl RootView {
                                                             if w <= 0.0 || h <= 0.0 {
                                                                 return;
                                                             }
-                                                            window.paint_quad(fill(
+                                                            window.paint_quad(gpui::PaintQuad::new(
                                                                 gpui::Bounds::new(
                                                                     point(
                                                                         origin.x + px(snap(x)),
@@ -311,8 +438,7 @@ impl RootView {
                                                                     ),
                                                                     size(px(snap(w)), px(snap(h))),
                                                                 ),
-                                                                color,
-                                                            ));
+                                                            ).background(color));
                                                         };
                                                         if radius <= 1.0 {
                                                             // Same row: a single straight run.
@@ -386,10 +512,23 @@ impl RootView {
                                             .absolute()
                                             .size_full(),
                                         )
-                                        // Nodes.
-                                        .children(self.vm_graph.iter().enumerate().map(
+                                        // Nodes (viewport-culled when the pane bounds are known).
+                                        .children(self.vm_graph.iter().enumerate().filter_map(
                                             |(index, node)| {
-                                                self.render_graph_node(index, node, zoom, cx)
+                                                if let Some((cl, ct, cr, cb)) = cull_rect {
+                                                    let left = (node.x - node.half_w) * zoom;
+                                                    let right = (node.x + node.half_w) * zoom;
+                                                    let top = (node.y - NODE_HALF_H) * zoom;
+                                                    let bottom = (node.y + NODE_HALF_H) * zoom;
+                                                    if right < cl
+                                                        || left > cr
+                                                        || bottom < ct
+                                                        || top > cb
+                                                    {
+                                                        return None;
+                                                    }
+                                                }
+                                                Some(self.render_graph_node(index, node, zoom, cx))
                                             },
                                         )),
                                 ),
@@ -620,6 +759,12 @@ impl RootView {
                         )
                     }),
             )
+            .on_mouse_down(MouseButton::Right, {
+                let id = version_id.clone();
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    this.version_context_menu(&id, event, cx);
+                })
+            })
             // A press arms a click; the release selects, unless the pointer
             // travelled, in which case the press was the start of a pan (the
             // handler for that sits on the canvas beneath). Double-click
@@ -715,9 +860,19 @@ impl RootView {
             );
         };
 
-        let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
-        let path_display = match &home {
-            Some(home) if project_item.path.starts_with(home.as_str()) => {
+        let (detail_key_w, version_col_min_w) = {
+            let metrics = self.ensure_ui_metrics(window);
+            // Cap the version column's min width to ~45% of the viewport so
+            // columns 1 & 2 stay usable even on narrow windows; the button row
+            // wraps gracefully if it ever runs out of horizontal room.
+            let max_col_w = (f32::from(window.viewport_size().width) * 0.44).max(320.0);
+            (
+                metrics.detail_key_width,
+                metrics.version_actions_min_width.min(max_col_w),
+            )
+        };
+        let path_display = match HOME_DIR.as_deref() {
+            Some(home) if project_item.path.starts_with(home) => {
                 format!("~{}", &project_item.path[home.len()..])
             }
             _ => project_item.path.clone(),
@@ -749,6 +904,13 @@ impl RootView {
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
+                            .on_mouse_down(MouseButton::Right, {
+                                let target = crate::ui::context_menus::Target::Project { path: self.backend.project_root_path(selected_index).unwrap_or_default().to_string(), file: project_item.file.clone() };
+                                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                    this.show_context_menu(target.clone(), event.position, cx);
+                                    cx.stop_propagation();
+                                })
+                            })
                             // Fixed-height blocks: the column can run short of
                             // room, and a shrinking text block clips to nothing.
                             .child(caption(&theme, tr("versions.project")))
@@ -794,7 +956,7 @@ impl RootView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(8.0))
-                                                    .child(detail_key(&theme, tr("versions.file")))
+                                                    .child(detail_key(&theme, tr("versions.file"), detail_key_w))
                                                     .child(div().flex_1().min_w_0().child(
                                                         self.render_combo(
                                                             "primary-file",
@@ -824,11 +986,22 @@ impl RootView {
                                                 &theme,
                                                 tr("versions.file"),
                                                 project_item.file.clone(),
+                                                detail_key_w,
                                             ))
                                         }
                                     })
-                                    .child(detail_row(&theme, tr("versions.path"), path_display))
-                                    .child(detail_row(&theme, tr("versions.opened"), last_opened)),
+                                    .child(detail_row(
+                                        &theme,
+                                        tr("versions.path"),
+                                        path_display,
+                                        detail_key_w,
+                                    ))
+                                    .child(detail_row(
+                                        &theme,
+                                        tr("versions.opened"),
+                                        last_opened,
+                                        detail_key_w,
+                                    )),
                             ),
                     )
                     .child(divider())
@@ -858,7 +1031,7 @@ impl RootView {
                                 cx,
                             ))
                             .child(div().flex_none().flex().justify_end().child(
-                                div().w(px(96.0)).child(panel_button(
+                                div().flex_none().min_w(px(96.0)).child(panel_button(
                                     "save-project-note",
                                     tr("versions.save_note"),
                                     ButtonVariant::Soft,
@@ -881,11 +1054,16 @@ impl RootView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(version_col_min_w))
                             .h_full()
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
+                            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                if !this.vm_selected_id.is_empty() {
+                                    this.version_context_menu(&this.vm_selected_id.clone(), event, cx);
+                                }
+                            }))
                             .child(
                                 div()
                                     .h(px(15.0))
@@ -957,10 +1135,11 @@ impl RootView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .flex_none()
                                     .gap(px(8.0))
-                                    .child(div().w(px(76.0)).child(panel_button(
+                                    .child(div().flex_none().min_w(px(72.0)).child(panel_button(
                                         "delete-version",
                                         tr("versions.delete"),
                                         ButtonVariant::Danger,
@@ -975,8 +1154,8 @@ impl RootView {
                                             cx.notify();
                                         },
                                     )))
-                                    .child(div().flex_1())
-                                    .child(div().w(px(100.0)).child(panel_button(
+                                    .child(div().flex_1().min_w(px(4.0)))
+                                    .child(div().flex_none().min_w(px(96.0)).child(panel_button(
                                         "save-version-note",
                                         tr("versions.save_note"),
                                         ButtonVariant::Soft,
@@ -992,7 +1171,7 @@ impl RootView {
                                             cx.notify();
                                         },
                                     )))
-                                    .child(div().w(px(118.0)).child(panel_button(
+                                    .child(div().flex_none().min_w(px(104.0)).child(panel_button(
                                         "open-version",
                                         tr("versions.open"),
                                         ButtonVariant::Primary,
@@ -1013,16 +1192,16 @@ impl RootView {
     }
 }
 
-/// One line of the project inspector: a muted key in a fixed column and
+/// One line of the project inspector: a muted key in a measured column and
 /// its value.
-fn detail_row(theme: &Theme, key: &str, value: String) -> impl IntoElement {
+fn detail_row(theme: &Theme, key: &str, value: String, key_width: f32) -> impl IntoElement {
     div()
         // Same height as the file picker, so the rows share one rhythm.
         .h(px(CONTROL_HEIGHT))
         .flex()
         .items_center()
         .gap(px(8.0))
-        .child(detail_key(theme, key))
+        .child(detail_key(theme, key, key_width))
         .child(
             div()
                 .flex_1()
@@ -1034,12 +1213,76 @@ fn detail_row(theme: &Theme, key: &str, value: String) -> impl IntoElement {
         )
 }
 
-/// Key column of the inspector rows.
-fn detail_key(theme: &Theme, key: &str) -> impl IntoElement {
+/// Key column of the inspector rows, sized to the active language's widest key.
+fn detail_key(theme: &Theme, key: &str, width: f32) -> impl IntoElement {
     div()
-        .w(px(52.0))
+        .w(px(width))
         .flex_none()
         .text_size(px(12.0))
         .text_color(theme.vm_text_meta)
+        .whitespace_nowrap()
         .child(SharedString::from(key.to_string()))
+}
+
+#[cfg(test)]
+mod paint_cache_tests {
+    use super::*;
+    use musit_core::backend::{VersionEntry, VersionGraphNode};
+
+    #[test]
+    fn ancestor_lookup_terminates_on_cycles_and_missing_parents() {
+        let graph = GraphPaintData {
+            nodes: vec![
+                PaintNode {
+                    parent_index: Some(1),
+                    x: 0.0,
+                    y: 0.0,
+                    half_w: 0.0,
+                    col: 0,
+                },
+                PaintNode {
+                    parent_index: Some(0),
+                    x: 0.0,
+                    y: 0.0,
+                    half_w: 0.0,
+                    col: 0,
+                },
+            ],
+            index_by_id: [("child".into(), 0), ("parent".into(), 1)].into(),
+        };
+        assert_eq!(graph.ancestors_mask("child"), vec![true, true]);
+        assert_eq!(graph.ancestors_mask("missing"), vec![false, false]);
+        assert_eq!(graph.ancestors_mask(""), vec![false, false]);
+    }
+
+    #[test]
+    fn geometry_tracks_relayout_and_replacement() {
+        let parent = GraphNode::from(VersionGraphNode {
+            version: VersionEntry {
+                id: "parent".into(),
+                ..VersionEntry::default()
+            },
+            parent_id: String::new(),
+            depth: 0,
+        });
+        let mut child = GraphNode::from(VersionGraphNode {
+            version: VersionEntry {
+                id: "child".into(),
+                ..VersionEntry::default()
+            },
+            parent_id: "parent".into(),
+            depth: 1,
+        });
+        child.x = 42.0;
+        let old = GraphPaintData::new(&[parent.clone(), child.clone()]);
+        child.x = 84.0;
+        let updated = GraphPaintData::new(&[parent, child]);
+        assert_eq!(old.nodes[1].parent_index, Some(0));
+        assert_eq!(old.nodes[1].x, 42.0);
+        assert_eq!(updated.nodes[1].x, 84.0);
+        assert_eq!(updated.ancestors_mask("child"), vec![true, true]);
+        let cleared = GraphPaintData::new(&[]);
+        assert!(cleared.nodes.is_empty());
+        assert!(cleared.ancestors_mask("child").is_empty());
+    }
 }

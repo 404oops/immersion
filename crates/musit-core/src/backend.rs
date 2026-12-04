@@ -21,8 +21,8 @@ use crate::path_cleanup::{
 };
 use crate::project_discovery::{self, DiscoveredProject};
 use crate::project_registry::{
-    AppSettings, DEFAULT_THEME_SATURATION, ProjectRegistry, app_config_directory,
-    clamp_theme_saturation,
+    AppSettings, DEFAULT_STORAGE_SAVER_KEEP, DEFAULT_THEME_SATURATION, MAX_STORAGE_SAVER_KEEP,
+    MIN_STORAGE_SAVER_KEEP, ProjectRegistry, app_config_directory, clamp_theme_saturation,
 };
 use crate::snapshot_service::SnapshotNotice;
 use crate::version_id;
@@ -400,7 +400,7 @@ pub(crate) fn sha256_file_hex(file_path: &str) -> String {
         }
     }
     let digest = hasher.finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::object_store::hex_lower(&digest)
 }
 
 /// Marks the version whose files match what is on disk, using `hash_of` to
@@ -640,6 +640,9 @@ fn artifact_set_contains(artifacts: &HashSet<String>, candidate: &str) -> bool {
 const FILE_HASH_CACHE_CAP: usize = 4096;
 /// Parsed-log entries hold a project's whole version list, so far fewer fit.
 const PARSED_LOG_CACHE_CAP: usize = 16;
+/// Max project version lists kept in RAM on the backend; older non-selected
+/// projects are evicted as the user browses across many projects.
+const VERSIONS_CACHE_CAP: usize = 16;
 
 /// A cached value validated by the source file's (mtime, len), aged by a
 /// shared use counter so stale projects fall out of the bounded caches.
@@ -900,8 +903,7 @@ pub struct AppBackend {
     selected_project_key: String,
     projects: Vec<ProjectListItem>,
     activity: Vec<String>,
-    activity_all: Vec<String>,
-    activity_levels: Vec<LogLevel>,
+    activity_all: std::collections::VecDeque<(LogLevel, String)>,
     log_level: LogLevel,
     search_text: String,
     sort_mode: SortMode,
@@ -915,6 +917,10 @@ pub struct AppBackend {
     launch_at_startup: bool,
     snapshot_retention: i32,
     notifications_enabled: bool,
+    show_tab_close_buttons: bool,
+    storage_saver_enabled: bool,
+    storage_saver_keep: i32,
+    storage_saved_bytes: u64,
     color_scheme_mode: ColorSchemeMode,
     language: String,
 
@@ -1017,8 +1023,7 @@ impl AppBackend {
             project_root: String::new(),
             projects: Vec::new(),
             activity: Vec::new(),
-            activity_all: Vec::new(),
-            activity_levels: Vec::new(),
+            activity_all: std::collections::VecDeque::new(),
             log_level: LogLevel::Info,
             search_text: String::new(),
             sort_mode: SortMode::Name,
@@ -1032,6 +1037,10 @@ impl AppBackend {
             launch_at_startup: false,
             snapshot_retention: UNCOMPRESSED_RECENT_VERSIONS,
             notifications_enabled: true,
+            show_tab_close_buttons: false,
+            storage_saver_enabled: false,
+            storage_saver_keep: DEFAULT_STORAGE_SAVER_KEEP,
+            storage_saved_bytes: 0,
             color_scheme_mode: ColorSchemeMode::System,
             language: "en".to_string(),
             visible_project_indexes: Vec::new(),
@@ -1083,6 +1092,12 @@ impl AppBackend {
             MAX_UNCOMPRESSED_RECENT_VERSIONS,
         );
         backend.notifications_enabled = saved_settings.notifications_enabled;
+        backend.show_tab_close_buttons = saved_settings.show_tab_close_buttons;
+        backend.storage_saver_enabled = saved_settings.storage_saver_enabled;
+        backend.storage_saver_keep = saved_settings
+            .storage_saver_keep
+            .clamp(MIN_STORAGE_SAVER_KEEP, MAX_STORAGE_SAVER_KEEP);
+        backend.storage_saved_bytes = saved_settings.storage_saved_bytes;
         backend.color_scheme_mode =
             color_scheme_mode_from_string(if saved_settings.color_scheme_mode.is_empty() {
                 strings::COLOR_SCHEME_SYSTEM
@@ -1399,8 +1414,13 @@ impl AppBackend {
 
     /// Drains queued cross-thread messages (discovery progress, watcher
     /// events, snapshot notices) and due timers. Call this regularly.
-    pub fn process_pending(&mut self) {
+    /// Drains cross-thread work and due timers. Returns whether anything is
+    /// in progress, so the host can poll quickly while busy and back off to
+    /// a slow cadence when idle (a background app should not wake the CPU).
+    pub fn process_pending(&mut self) -> bool {
+        let mut busy = false;
         while let Ok(msg) = self.msg_rx.try_recv() {
+            busy = true;
             self.handle_msg(msg);
         }
 
@@ -1424,6 +1444,14 @@ impl AppBackend {
         }
 
         self.advance_monitoring_init();
+
+        busy || !self.events.is_empty()
+            || self.monitoring_init_in_flight.is_some()
+            || !self.monitoring_init_queue.is_empty()
+            || !self.version_loads_in_flight.is_empty()
+            || self.is_scanning_projects()
+            || self.theme_hue_persist_deadline.is_some()
+            || self.theme_saturation_persist_deadline.is_some()
     }
 
     /// Persists any debounced settings immediately; call on app shutdown,
@@ -1539,6 +1567,9 @@ impl AppBackend {
                     version_id,
                     relative_path,
                 } => {
+                    if self.storage_saver_enabled {
+                        self.auto_prune_after_save(&project_root, &relative_path, &version_id);
+                    }
                     let project_name = file_name(&project_root).to_string();
                     self.push_event(BackendEvent::ProjectSaveRecorded {
                         project_name,
@@ -1664,6 +1695,19 @@ impl AppBackend {
                     .versions_by_project
                     .get(&key)
                     .is_none_or(|existing| existing != &versions);
+                if !self.versions_by_project.contains_key(&key)
+                    && self.versions_by_project.len() >= VERSIONS_CACHE_CAP
+                {
+                    let selected = self.selected_project_key.as_str();
+                    if let Some(evict_key) = self
+                        .versions_by_project
+                        .keys()
+                        .find(|candidate| candidate.as_str() != selected)
+                        .cloned()
+                    {
+                        self.versions_by_project.remove(&evict_key);
+                    }
+                }
                 self.versions_by_project.insert(key.clone(), versions);
                 if changed && key == self.selected_project_key {
                     self.push_event(BackendEvent::SelectedProjectVersionGraphChanged);
@@ -1857,6 +1901,48 @@ impl AppBackend {
         self.push_event(BackendEvent::SnapshotRetentionChanged);
     }
 
+    pub fn show_tab_close_buttons(&self) -> bool {
+        self.show_tab_close_buttons
+    }
+
+    pub fn set_show_tab_close_buttons(&mut self, value: bool) {
+        if self.show_tab_close_buttons != value {
+            self.show_tab_close_buttons = value;
+            self.persist_app_settings();
+        }
+    }
+
+    pub fn storage_saver_enabled(&self) -> bool {
+        self.storage_saver_enabled
+    }
+
+    pub fn set_storage_saver_enabled(&mut self, value: bool) {
+        if self.storage_saver_enabled != value {
+            self.storage_saver_enabled = value;
+            self.persist_app_settings();
+            self.log_config_change(&format!(
+                "storage saver {}",
+                if value { "enabled" } else { "disabled" }
+            ));
+        }
+    }
+
+    pub fn storage_saver_keep(&self) -> i32 {
+        self.storage_saver_keep
+    }
+
+    pub fn set_storage_saver_keep(&mut self, value: i32) {
+        let clamped = value.clamp(MIN_STORAGE_SAVER_KEEP, MAX_STORAGE_SAVER_KEEP);
+        if self.storage_saver_keep != clamped {
+            self.storage_saver_keep = clamped;
+            self.persist_app_settings();
+        }
+    }
+
+    pub fn storage_saved_bytes(&self) -> u64 {
+        self.storage_saved_bytes
+    }
+
     pub fn notifications_enabled(&self) -> bool {
         self.notifications_enabled
     }
@@ -2014,6 +2100,12 @@ impl AppBackend {
         self.push_event(BackendEvent::SelectedProjectFilesChanged);
         self.push_event(BackendEvent::SelectedProjectPrimaryFileChanged);
         self.push_event(BackendEvent::SelectedProjectVersionGraphChanged);
+    }
+
+    /// Actual project directory for an action; list rows display its parent instead.
+    pub fn project_root_path(&self, visible_index: i32) -> Option<&str> {
+        self.visible_project(visible_index)
+            .map(|project| project.root_path.as_str())
     }
 
     pub fn selected_project_files(&self) -> Vec<String> {
@@ -2866,57 +2958,35 @@ impl AppBackend {
             return Vec::new();
         }
 
-        let versions = self
-            .versions_by_project
-            .get(&self.selected_project_key)
-            .cloned()
-            .unwrap_or_default();
+        let Some(versions) = self.versions_by_project.get(&self.selected_project_key) else {
+            return Vec::new();
+        };
         if versions.is_empty() {
             return Vec::new();
         }
 
-        let mut node_by_id: HashMap<String, VersionEntry> = HashMap::new();
-        let mut parent_of: HashMap<String, String> = HashMap::new();
-        for version in &versions {
-            if version.id.is_empty() {
-                continue;
+        let mut node_by_id: HashMap<&str, &VersionEntry> = HashMap::with_capacity(versions.len());
+        for version in versions {
+            if !version.id.is_empty() {
+                node_by_id.insert(version.id.as_str(), version);
             }
-            node_by_id.insert(version.id.clone(), version.clone());
-            parent_of.insert(version.id.clone(), version.parent.clone());
         }
 
-        let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
-        let mut resolved_parent: HashMap<String, String> = HashMap::new();
-        for (id, parent_id) in &parent_of {
-            let mut parent_id = parent_id.clone();
-            // Treat nodes whose parent no longer exists (e.g. deleted by
-            // older app versions) as roots instead of silently dropping
-            // their subtree.
-            if !parent_id.is_empty() && !node_by_id.contains_key(&parent_id) {
-                parent_id.clear();
-            }
-            resolved_parent.insert(id.clone(), parent_id.clone());
-            children_by_parent
-                .entry(parent_id)
-                .or_default()
-                .push(id.clone());
+        let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut resolved_parent: HashMap<&str, &str> = HashMap::with_capacity(node_by_id.len());
+        for (&id, &version) in &node_by_id {
+            let parent_id =
+                if !version.parent.is_empty() && node_by_id.contains_key(version.parent.as_str()) {
+                    version.parent.as_str()
+                } else {
+                    ""
+                };
+            resolved_parent.insert(id, parent_id);
+            children_by_parent.entry(parent_id).or_default().push(id);
         }
 
-        let mut graph: Vec<VersionGraphNode> = Vec::new();
-
-        fn append_children(
-            parent_id: &str,
-            depth: i32,
-            graph: &mut Vec<VersionGraphNode>,
-            children_by_parent: &HashMap<String, Vec<String>>,
-            node_by_id: &HashMap<String, VersionEntry>,
-            resolved_parent: &HashMap<String, String>,
-        ) {
-            let mut children = children_by_parent
-                .get(parent_id)
-                .cloned()
-                .unwrap_or_default();
-            children.sort_by(|a, b| {
+        for children in children_by_parent.values_mut() {
+            children.sort_unstable_by(|a, b| {
                 if version_id::less_than(a, b) {
                     std::cmp::Ordering::Less
                 } else if version_id::less_than(b, a) {
@@ -2925,17 +2995,36 @@ impl AppBackend {
                     std::cmp::Ordering::Equal
                 }
             });
-            for child_id in children {
-                let Some(version) = node_by_id.get(&child_id) else {
+        }
+
+        let mut graph: Vec<VersionGraphNode> = Vec::with_capacity(node_by_id.len());
+
+        fn append_children<'a>(
+            parent_id: &str,
+            depth: i32,
+            graph: &mut Vec<VersionGraphNode>,
+            children_by_parent: &HashMap<&'a str, Vec<&'a str>>,
+            node_by_id: &HashMap<&'a str, &'a VersionEntry>,
+            resolved_parent: &HashMap<&'a str, &'a str>,
+        ) {
+            let Some(children) = children_by_parent.get(parent_id) else {
+                return;
+            };
+            for &child_id in children {
+                let Some(&version) = node_by_id.get(child_id) else {
                     continue;
                 };
                 graph.push(VersionGraphNode {
                     version: version.clone(),
-                    parent_id: resolved_parent.get(&child_id).cloned().unwrap_or_default(),
+                    parent_id: resolved_parent
+                        .get(child_id)
+                        .copied()
+                        .unwrap_or_default()
+                        .to_string(),
                     depth,
                 });
                 append_children(
-                    &child_id,
+                    child_id,
                     depth + 1,
                     graph,
                     children_by_parent,
@@ -2983,7 +3072,22 @@ impl AppBackend {
             return false;
         }
 
-        let versions = self.get_project_versions(self.selected_project_index);
+        // Use the already-loaded version list when it contains the requested
+        // version; otherwise parse the log directly (without hashing disk
+        // files on the UI thread) so a newly recorded save whose async graph
+        // refresh is still in flight can still be restored immediately.
+        let fallback_versions;
+        let versions: &[VersionEntry] =
+            match self.versions_by_project.get(&self.selected_project_key) {
+                Some(cached) if cached.iter().any(|v| v.id == version_id_str) => cached.as_slice(),
+                _ => {
+                    let log_path =
+                        join_path(&project.root_path, strings::MUSIT_VERSION_LOG_RELATIVE_PATH);
+                    fallback_versions =
+                        self.parsed_versions_for(&log_path, &project.primary_project_file);
+                    fallback_versions.as_slice()
+                }
+            };
         let Some(mut version) = versions.iter().find(|v| v.id == version_id_str).cloned() else {
             return false;
         };
@@ -2993,7 +3097,7 @@ impl AppBackend {
         // full state as of that version: the newest entry for each file up to
         // and including it.
         let mut state_at_version: Vec<VersionFileEntry> = Vec::new();
-        for candidate in &versions {
+        for candidate in versions {
             for file in &candidate.files {
                 match state_at_version
                     .iter_mut()
@@ -3247,6 +3351,257 @@ impl AppBackend {
         true
     }
 
+    /// Atomically prunes all versions in `delete_ids` from the selected
+    /// project's version log, reparenting surviving descendants onto their
+    /// nearest surviving ancestor, and deleting freed staged copies and
+    /// unreferenced content-addressed objects. Returns the number of pruned
+    /// versions.
+    pub fn prune_selected_project_versions(&mut self, delete_ids: &HashSet<String>) -> usize {
+        if delete_ids.is_empty() {
+            return 0;
+        }
+        let Some(project) = self.visible_project(self.selected_project_index).cloned() else {
+            return 0;
+        };
+        let (pruned_count, freed_bytes) = prune_artifact_versions(
+            &project.root_path,
+            &project.primary_project_file,
+            delete_ids,
+        );
+        if pruned_count > 0 {
+            if freed_bytes > 0 {
+                self.storage_saved_bytes = self.storage_saved_bytes.saturating_add(freed_bytes);
+                self.persist_app_settings();
+            }
+            self.append_activity(&format!(
+                "[{}] pruned {} version(s) for {} (freed {})",
+                now_human(),
+                pruned_count,
+                project.name,
+                format_bytes(freed_bytes),
+            ));
+            self.request_selected_versions();
+        }
+        pruned_count
+    }
+
+    fn auto_prune_after_save(
+        &mut self,
+        project_root: &str,
+        relative_path: &str,
+        current_version_id: &str,
+    ) {
+        let keep_limit = self.storage_saver_keep.max(1) as usize;
+        let artifact = {
+            let candidate = backup_template::artifact_for_path(relative_path);
+            if candidate.is_empty() {
+                relative_path.to_string()
+            } else {
+                candidate
+            }
+        };
+        if artifact.is_empty() {
+            return;
+        }
+        let log_path = join_path(project_root, strings::MUSIT_VERSION_LOG_RELATIVE_PATH);
+        let mut versions = parse_versions_from_log(&log_path, &artifact);
+        if versions.len() <= keep_limit {
+            return;
+        }
+        for version in &mut versions {
+            version.is_current = version.id == current_version_id;
+        }
+        let nodes: Vec<VersionGraphNode> = versions
+            .into_iter()
+            .map(|version| VersionGraphNode {
+                parent_id: version.parent.clone(),
+                version,
+                depth: 0,
+            })
+            .collect();
+        let keep_ids = select_versions_to_keep(&nodes, keep_limit);
+        let delete_ids: HashSet<String> = nodes
+            .iter()
+            .filter(|n| !keep_ids.contains(&n.version.id))
+            .map(|n| n.version.id.clone())
+            .collect();
+        if delete_ids.is_empty() {
+            return;
+        }
+        let (pruned_count, freed_bytes) =
+            prune_artifact_versions(project_root, &artifact, &delete_ids);
+        if pruned_count > 0 {
+            if freed_bytes > 0 {
+                self.storage_saved_bytes = self.storage_saved_bytes.saturating_add(freed_bytes);
+                self.persist_app_settings();
+            }
+            self.versions_by_project.clear();
+            self.append_activity(&format!(
+                "[{}] storage saver pruned {} version(s) for {} (freed {})",
+                now_human(),
+                pruned_count,
+                artifact,
+                format_bytes(freed_bytes),
+            ));
+            if path_equals(project_root, &self.project_root) {
+                self.request_selected_versions();
+            }
+        }
+    }
+
+    /// Measures staged and compressed object sizes for the selected project
+    /// once so the per-project Version Pruner modal can show exact before/after
+    /// storage and savings as the user adjusts the keep count.
+    pub fn selected_project_storage_snapshot(&self) -> ProjectStorageSnapshot {
+        let Some(project) = self.visible_project(self.selected_project_index) else {
+            return ProjectStorageSnapshot::default();
+        };
+        scan_project_storage_snapshot(&project.root_path, &project.primary_project_file)
+    }
+
+    /// Scans all discovered projects across every watched folder once and
+    /// returns per-project artifact version sizes so the Global Pruner /
+    /// Storage Saver UI can preview any keep limit and estimated storage
+    /// savings in memory with zero disk I/O.
+    pub fn global_prune_snapshot(&self) -> GlobalPruneSnapshot {
+        let mut stats_by_root: HashMap<String, RootStorageStats> = HashMap::new();
+        let mut seen_projects: HashSet<(String, String)> = HashSet::new();
+        let mut per_project_artifacts: Vec<Vec<Vec<u64>>> = Vec::new();
+        let mut total_storage_bytes = 0u64;
+
+        for workspace in &self.workspaces {
+            for project in &workspace.discovered_projects {
+                let root_norm = normalize_folder_path(&project.root_path);
+                let dedup_key = (
+                    root_norm.clone(),
+                    normalize_artifact_key(&project.primary_project_file),
+                );
+                if !seen_projects.insert(dedup_key) {
+                    continue;
+                }
+                if !stats_by_root.contains_key(&root_norm) {
+                    let stats = scan_root_storage_stats(&project.root_path);
+                    total_storage_bytes = total_storage_bytes.saturating_add(stats.total_bytes);
+                    stats_by_root.insert(root_norm.clone(), stats);
+                }
+                let root_stats = &stats_by_root[&root_norm];
+                let artifacts = project_tracked_artifacts(project);
+                let mut artifact_sizes = Vec::with_capacity(artifacts.len());
+                for artifact in artifacts {
+                    let key = normalize_artifact_key(artifact);
+                    artifact_sizes.push(
+                        root_stats
+                            .version_reclaimable_bytes_by_artifact
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                per_project_artifacts.push(artifact_sizes);
+            }
+        }
+
+        GlobalPruneSnapshot {
+            total_storage_bytes,
+            per_project_artifacts,
+        }
+    }
+
+    /// Prunes every discovered project across all watched folders down to at
+    /// most `keep_count` versions per tracked artifact, always protecting each
+    /// project's current on-disk version.
+    pub fn prune_all_projects(&mut self, keep_count: usize) -> GlobalPruneResult {
+        let keep_limit = keep_count.max(1);
+        let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+        let mut seen_projects: HashSet<(String, String)> = HashSet::new();
+
+        for workspace in &self.workspaces {
+            for project in &workspace.discovered_projects {
+                let dedup_key = (
+                    normalize_folder_path(&project.root_path),
+                    normalize_artifact_key(&project.primary_project_file),
+                );
+                if !seen_projects.insert(dedup_key) {
+                    continue;
+                }
+                let artifacts: Vec<String> = project_tracked_artifacts(project)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                targets.push((project.root_path.clone(), artifacts));
+            }
+        }
+
+        let mut pruned_versions = 0usize;
+        let mut pruned_projects = 0usize;
+        let mut freed_bytes = 0u64;
+
+        for (root_path, artifacts) in targets {
+            let log_path = join_path(&root_path, strings::MUSIT_VERSION_LOG_RELATIVE_PATH);
+            let mut project_pruned = false;
+            for artifact in artifacts {
+                let mut versions = parse_versions_from_log(&log_path, &artifact);
+                if versions.len() <= keep_limit {
+                    continue;
+                }
+                let pseudo_project = DiscoveredProject {
+                    root_path: root_path.clone(),
+                    primary_project_file: artifact.clone(),
+                    ..DiscoveredProject::default()
+                };
+                self.mark_current_version(&pseudo_project, &mut versions);
+                let nodes: Vec<VersionGraphNode> = versions
+                    .into_iter()
+                    .map(|version| VersionGraphNode {
+                        parent_id: version.parent.clone(),
+                        version,
+                        depth: 0,
+                    })
+                    .collect();
+                let keep_ids = select_versions_to_keep(&nodes, keep_limit);
+                let delete_ids: HashSet<String> = nodes
+                    .iter()
+                    .filter(|n| !keep_ids.contains(&n.version.id))
+                    .map(|n| n.version.id.clone())
+                    .collect();
+                if delete_ids.is_empty() {
+                    continue;
+                }
+                let (removed, bytes) = prune_artifact_versions(&root_path, &artifact, &delete_ids);
+                if removed > 0 {
+                    pruned_versions += removed;
+                    freed_bytes = freed_bytes.saturating_add(bytes);
+                    project_pruned = true;
+                }
+            }
+            if project_pruned {
+                pruned_projects += 1;
+            }
+        }
+
+        if pruned_versions > 0 {
+            if freed_bytes > 0 {
+                self.storage_saved_bytes = self.storage_saved_bytes.saturating_add(freed_bytes);
+                self.persist_app_settings();
+            }
+            self.versions_by_project.clear();
+            self.append_activity(&format!(
+                "[{}] global prune: removed {} version(s) across {} project(s) (freed {})",
+                now_human(),
+                pruned_versions,
+                pruned_projects,
+                format_bytes(freed_bytes),
+            ));
+            self.request_selected_versions();
+        }
+
+        GlobalPruneResult {
+            pruned_versions,
+            pruned_projects,
+            freed_bytes,
+        }
+    }
+
     // ---- Config / activity ---------------------------------------------------
 
     pub fn reset_config(&mut self) -> bool {
@@ -3273,7 +3628,6 @@ impl AppBackend {
         self.projects.clear();
         self.activity_all.clear();
         self.activity.clear();
-        self.activity_levels.clear();
         self.search_text.clear();
         self.selected_project_index = -1;
         self.selected_project_note.clear();
@@ -3281,6 +3635,8 @@ impl AppBackend {
         self.project_notes.clear();
         self.project_primary_files.clear();
         self.last_opened_at_by_project.clear();
+        self.versions_by_project.clear();
+        self.version_loads_in_flight.clear();
         self.file_hash_cache.borrow_mut().clear();
         self.parsed_log_cache.borrow_mut().clear();
 
@@ -3292,6 +3648,10 @@ impl AppBackend {
         self.log_level = LogLevel::Info;
         self.snapshot_retention = UNCOMPRESSED_RECENT_VERSIONS;
         self.notifications_enabled = true;
+        self.show_tab_close_buttons = false;
+        self.storage_saver_enabled = false;
+        self.storage_saver_keep = DEFAULT_STORAGE_SAVER_KEEP;
+        self.storage_saved_bytes = 0;
         self.color_scheme_mode = ColorSchemeMode::System;
         self.language = "en".to_string();
         self.launch_at_startup = false;
@@ -3337,7 +3697,7 @@ impl AppBackend {
         }
 
         let mut contents = String::new();
-        for line in &self.activity_all {
+        for (_, line) in &self.activity_all {
             contents.push_str(line);
             contents.push('\n');
         }
@@ -3375,6 +3735,10 @@ impl AppBackend {
             log_level: self.log_level().to_string(),
             snapshot_retention: self.snapshot_retention,
             notifications_enabled: self.notifications_enabled,
+            show_tab_close_buttons: self.show_tab_close_buttons,
+            storage_saver_enabled: self.storage_saver_enabled,
+            storage_saver_keep: self.storage_saver_keep,
+            storage_saved_bytes: self.storage_saved_bytes,
             // The updater can change this independently of backend settings.
             auto_updates_enabled: self
                 .project_registry
@@ -3401,38 +3765,32 @@ impl AppBackend {
     }
 
     fn append_activity_with_level(&mut self, line: &str, level: LogLevel) {
-        self.activity_all.push(line.to_string());
-        self.activity_levels.push(level);
-        let trimmed = self.trim_activity_log();
-        let visible = !(self.log_level == LogLevel::Info && level == LogLevel::Debug);
-        if trimmed {
-            self.rebuild_visible_activity();
-        } else if visible {
-            // Append incrementally instead of re-cloning the filtered list.
+        let is_visible =
+            |lvl: LogLevel, filter: LogLevel| !(filter == LogLevel::Info && lvl == LogLevel::Debug);
+        self.activity_all.push_back((level, line.to_string()));
+        let mut visible_changed = false;
+        while self.activity_all.len() > MAX_ACTIVITY_LINES {
+            if let Some((popped_level, _)) = self.activity_all.pop_front()
+                && is_visible(popped_level, self.log_level)
+                && !self.activity.is_empty()
+            {
+                self.activity.remove(0);
+                visible_changed = true;
+            }
+        }
+        if is_visible(level, self.log_level) {
             self.activity.push(line.to_string());
-            self.push_event(BackendEvent::ActivityChanged);
+            visible_changed = true;
         }
         // A filtered-out debug line changes nothing user-visible: no event,
         // so idle watcher chatter doesn't force re-renders.
+        if visible_changed {
+            self.push_event(BackendEvent::ActivityChanged);
+        }
     }
 
     fn log_config_change(&mut self, detail: &str) {
         self.append_debug_activity(&format!("[{}] config: {}", now_human(), detail));
-    }
-
-    fn trim_activity_log(&mut self) -> bool {
-        if self.activity_all.len() <= MAX_ACTIVITY_LINES {
-            return false;
-        }
-
-        let excess = self.activity_all.len() - MAX_ACTIVITY_LINES;
-        self.activity_all.drain(..excess);
-        if self.activity_levels.len() > excess {
-            self.activity_levels.drain(..excess);
-        } else {
-            self.activity_levels.clear();
-        }
-        true
     }
 
     fn append_activity(&mut self, line: &str) {
@@ -3445,13 +3803,8 @@ impl AppBackend {
 
     fn rebuild_visible_activity(&mut self) {
         let mut filtered: Vec<String> = Vec::with_capacity(self.activity_all.len());
-        for (i, line) in self.activity_all.iter().enumerate() {
-            let level = self
-                .activity_levels
-                .get(i)
-                .copied()
-                .unwrap_or(LogLevel::Info);
-            if self.log_level == LogLevel::Info && level == LogLevel::Debug {
+        for (level, line) in &self.activity_all {
+            if self.log_level == LogLevel::Info && *level == LogLevel::Debug {
                 continue;
             }
             filtered.push(line.clone());
@@ -3567,20 +3920,24 @@ impl AppBackend {
 
     fn rebuild_visible_projects(&mut self) {
         let query = self.search_text.trim().to_lowercase();
+        let active_idx = usize::try_from(self.active_workspace).ok();
+        let projects: &[DiscoveredProject] = active_idx
+            .and_then(|i| self.workspaces.get(i))
+            .map(|w| w.discovered_projects.as_slice())
+            .unwrap_or(&[]);
 
-        let projects: Vec<DiscoveredProject> = self.active_projects().to_vec();
         let mut visible: Vec<usize> = Vec::with_capacity(projects.len());
         for (i, project) in projects.iter().enumerate() {
             if !query.is_empty() {
-                let haystack = format!(
-                    "{} {} {} {}",
-                    project.name,
-                    project.primary_project_file,
-                    project.root_path,
-                    project.kind.to_display_string()
-                )
-                .to_lowercase();
-                if !haystack.contains(&query) {
+                let matches = project.name.to_lowercase().contains(&query)
+                    || project.primary_project_file.to_lowercase().contains(&query)
+                    || project.root_path.to_lowercase().contains(&query)
+                    || project
+                        .kind
+                        .to_display_string()
+                        .to_lowercase()
+                        .contains(&query);
+                if !matches {
                     continue;
                 }
             }
@@ -3588,19 +3945,25 @@ impl AppBackend {
         }
 
         let sort_mode = self.sort_mode;
-        // No filesystem access here: modified times came with the scan and
-        // the watcher keeps them current, so rebuilding the list is free
-        // even when the folder sits on a slow share.
-        let opened: Vec<Option<SystemTime>> = projects
+        // Precompute sort keys once (O(N)) instead of allocating 4x lowercase
+        // Strings per comparison inside `sort_by`.
+        let sort_keys: Vec<(Option<SystemTime>, String, String)> = projects
             .iter()
-            .map(|project| self.effective_last_opened(project))
+            .map(|project| {
+                (
+                    self.effective_last_opened(project),
+                    project.name.to_lowercase(),
+                    project.root_path.to_lowercase(),
+                )
+            })
             .collect();
-        visible.sort_by(|&left, &right| {
-            let l = &projects[left];
-            let r = &projects[right];
+
+        visible.sort_unstable_by(|&left, &right| {
+            let (lo, ref l_name, ref l_root) = sort_keys[left];
+            let (ro, ref r_name, ref r_root) = sort_keys[right];
 
             if sort_mode == SortMode::LastOpened {
-                match (opened[left], opened[right]) {
+                match (lo, ro) {
                     (Some(_), None) => return std::cmp::Ordering::Less,
                     (None, Some(_)) => return std::cmp::Ordering::Greater,
                     (Some(lo), Some(ro)) if lo != ro => return ro.cmp(&lo),
@@ -3608,40 +3971,31 @@ impl AppBackend {
                 }
             }
 
-            let by_name = l.name.to_lowercase().cmp(&r.name.to_lowercase());
+            let by_name = l_name.cmp(r_name);
             if by_name != std::cmp::Ordering::Equal {
                 return by_name;
             }
-            l.root_path.to_lowercase().cmp(&r.root_path.to_lowercase())
+            l_root.cmp(r_root)
         });
 
-        self.visible_project_indexes = visible;
+        // Compute the remapped selection index and ProjectListItems while still
+        // borrowing `projects` without cloning `DiscoveredProject`s.
+        let new_selected_index = if !self.selected_project_key.is_empty() {
+            visible
+                .iter()
+                .position(|&discovered_index| {
+                    project_key_of(&projects[discovered_index]) == self.selected_project_key
+                })
+                .map(|i| i as i32)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
 
-        // The selected index points into the visible list, so remap it
-        // whenever that list changes; otherwise operations act on the wrong
-        // project.
-        if !self.selected_project_key.is_empty() {
-            let mut new_index = -1i32;
-            for (i, &discovered_index) in self.visible_project_indexes.iter().enumerate() {
-                if project_key_of(&projects[discovered_index]) == self.selected_project_key {
-                    new_index = i as i32;
-                    break;
-                }
-            }
-            if new_index != self.selected_project_index {
-                self.selected_project_index = new_index;
-                self.push_event(BackendEvent::SelectedProjectIndexChanged);
-            }
-        } else if self.selected_project_index != -1 {
-            self.selected_project_index = -1;
-            self.push_event(BackendEvent::SelectedProjectIndexChanged);
-        }
-
-        let mut items: Vec<ProjectListItem> =
-            Vec::with_capacity(self.visible_project_indexes.len());
-        for &index in &self.visible_project_indexes {
+        let mut items: Vec<ProjectListItem> = Vec::with_capacity(visible.len());
+        for &index in &visible {
             let project = &projects[index];
-            let effective_last_opened = opened[index];
+            let effective_last_opened = sort_keys[index].0;
             let parent = parent_path(&project.root_path);
             items.push(ProjectListItem {
                 name: project.name.clone(),
@@ -3654,6 +4008,12 @@ impl AppBackend {
                 file: project.primary_project_file.clone(),
                 last_opened: format_human_date_time(effective_last_opened),
             });
+        }
+
+        self.visible_project_indexes = visible;
+        if new_selected_index != self.selected_project_index {
+            self.selected_project_index = new_selected_index;
+            self.push_event(BackendEvent::SelectedProjectIndexChanged);
         }
 
         self.projects = items;
@@ -3727,6 +4087,11 @@ impl AppBackend {
             .map(|(key, _)| key.clone())
             .collect();
         for key in doomed {
+            let prefix = format!("{key}\u{0}");
+            self.versions_by_project
+                .retain(|proj_key, _| !proj_key.starts_with(&prefix));
+            self.version_loads_in_flight
+                .retain(|proj_key| !proj_key.starts_with(&prefix));
             self.canonical_root_by_key.remove(&key);
             self.folder_by_root_key.remove(&key);
         }
@@ -3876,6 +4241,16 @@ impl AppBackend {
             self.workspaces[index].watcher = Some(watcher);
             self.workspaces[index].watcher_ready = false;
         }
+    }
+
+    /// Stops watchers and snapshot services before a user-requested filesystem operation.
+    /// Wait for the returned receiver off the UI thread before changing files.
+    /// Call `load_projects_from_folder` afterwards to rediscover files and resume monitoring.
+    pub fn pause_folder_monitoring(&mut self, folder_root: &str) -> std::sync::mpsc::Receiver<()> {
+        self.stop_monitoring_for_folder(folder_root);
+        let (done, ready) = std::sync::mpsc::channel();
+        self.versioning.send(VersioningJob::Barrier(done));
+        ready
     }
 
     fn stop_monitoring_for_folder(&mut self, folder_root: &str) {
@@ -4150,5 +4525,811 @@ fn color_scheme_mode_to_string(mode: ColorSchemeMode) -> &'static str {
         ColorSchemeMode::Light => strings::COLOR_SCHEME_LIGHT,
         ColorSchemeMode::Dark => strings::COLOR_SCHEME_DARK,
         ColorSchemeMode::System => strings::COLOR_SCHEME_SYSTEM,
+    }
+}
+
+/// Chooses which `keep_count` versions to retain when pruning `nodes`: keeps
+/// the newest versions by `(timestamp, version_id)` and always protects the
+/// `is_current` version (swapping out the oldest kept version if needed so the
+/// kept count still matches `keep_count`).
+pub fn select_versions_to_keep(nodes: &[VersionGraphNode], keep_count: usize) -> HashSet<String> {
+    if keep_count == 0 || nodes.is_empty() {
+        return HashSet::new();
+    }
+    if keep_count >= nodes.len() {
+        return nodes.iter().map(|n| n.version.id.clone()).collect();
+    }
+
+    let mut ranked: Vec<usize> = (0..nodes.len()).collect();
+    // Newest first: timestamp descending, then version_id descending.
+    ranked.sort_unstable_by(|&a, &b| {
+        let va = &nodes[a].version;
+        let vb = &nodes[b].version;
+        vb.timestamp.cmp(&va.timestamp).then_with(|| {
+            if version_id::less_than(&va.id, &vb.id) {
+                std::cmp::Ordering::Greater
+            } else if version_id::less_than(&vb.id, &va.id) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
+
+    let mut kept_indices: Vec<usize> = ranked[..keep_count].to_vec();
+    if let Some(current_idx) = nodes.iter().position(|n| n.version.is_current)
+        && !kept_indices.contains(&current_idx)
+        && let Some(last) = kept_indices.last_mut()
+    {
+        *last = current_idx;
+    }
+
+    kept_indices
+        .into_iter()
+        .map(|i| nodes[i].version.id.clone())
+        .collect()
+}
+
+/// Computes the exact post-prune version graph for `keep_ids`, reparenting any
+/// surviving node whose parent was pruned onto its nearest surviving ancestor
+/// and ordering in depth-first display order.
+pub fn preview_pruned_graph(
+    nodes: &[VersionGraphNode],
+    keep_ids: &HashSet<String>,
+) -> Vec<VersionGraphNode> {
+    if nodes.is_empty() || keep_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let mut parent_of: HashMap<&str, &str> = HashMap::with_capacity(nodes.len());
+    let mut node_by_id: HashMap<&str, &VersionGraphNode> = HashMap::with_capacity(keep_ids.len());
+    for node in nodes {
+        let id = node.version.id.as_str();
+        parent_of.insert(id, node.parent_id.as_str());
+        if keep_ids.contains(id) {
+            node_by_id.insert(id, node);
+        }
+    }
+
+    fn resolve_parent<'a>(
+        start: &'a str,
+        node_by_id: &HashMap<&'a str, &'a VersionGraphNode>,
+        parent_of: &HashMap<&'a str, &'a str>,
+    ) -> &'a str {
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        let mut candidate = start;
+        while !candidate.is_empty() && visited.insert(candidate) {
+            if node_by_id.contains_key(candidate) {
+                return candidate;
+            }
+            candidate = parent_of.get(candidate).copied().unwrap_or("");
+        }
+        ""
+    }
+
+    let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut resolved_parent: HashMap<&str, &str> = HashMap::with_capacity(node_by_id.len());
+    for (&id, &node) in &node_by_id {
+        let parent = resolve_parent(node.parent_id.as_str(), &node_by_id, &parent_of);
+        resolved_parent.insert(id, parent);
+        children_by_parent.entry(parent).or_default().push(id);
+    }
+    for children in children_by_parent.values_mut() {
+        children.sort_unstable_by(|a, b| {
+            if version_id::less_than(a, b) {
+                std::cmp::Ordering::Less
+            } else if version_id::less_than(b, a) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+    }
+
+    let mut out = Vec::with_capacity(node_by_id.len());
+    fn append<'a>(
+        parent: &str,
+        depth: i32,
+        out: &mut Vec<VersionGraphNode>,
+        children_by_parent: &HashMap<&'a str, Vec<&'a str>>,
+        node_by_id: &HashMap<&'a str, &'a VersionGraphNode>,
+        resolved_parent: &HashMap<&'a str, &'a str>,
+    ) {
+        let Some(children) = children_by_parent.get(parent) else {
+            return;
+        };
+        for &child in children {
+            let Some(&node) = node_by_id.get(child) else {
+                continue;
+            };
+            let mut version = node.version.clone();
+            let new_parent = resolved_parent
+                .get(child)
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            version.parent = new_parent.clone();
+            out.push(VersionGraphNode {
+                version,
+                parent_id: new_parent,
+                depth,
+            });
+            append(
+                child,
+                depth + 1,
+                out,
+                children_by_parent,
+                node_by_id,
+                resolved_parent,
+            );
+        }
+    }
+
+    append(
+        "",
+        0,
+        &mut out,
+        &children_by_parent,
+        &node_by_id,
+        &resolved_parent,
+    );
+    out
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectStorageSnapshot {
+    pub total_bytes: u64,
+    version_staged_bytes: HashMap<String, u64>,
+    version_object_hashes: HashMap<String, Vec<String>>,
+    object_sizes: HashMap<String, u64>,
+    external_object_hashes: HashSet<String>,
+}
+
+impl ProjectStorageSnapshot {
+    /// Returns `(after_bytes, saved_bytes)` if only `keep_ids` are kept.
+    pub fn preview_after(&self, keep_ids: &HashSet<String>) -> (u64, u64) {
+        let mut freed_staged = 0u64;
+        let mut kept_objects: HashSet<&str> = HashSet::new();
+        let mut deleted_objects: HashSet<&str> = HashSet::new();
+
+        for (id, &staged_bytes) in &self.version_staged_bytes {
+            let kept = keep_ids.contains(id);
+            if !kept {
+                freed_staged = freed_staged.saturating_add(staged_bytes);
+            }
+            if let Some(hashes) = self.version_object_hashes.get(id) {
+                for hash in hashes {
+                    if kept {
+                        kept_objects.insert(hash.as_str());
+                    } else {
+                        deleted_objects.insert(hash.as_str());
+                    }
+                }
+            }
+        }
+
+        let mut freed_objects = 0u64;
+        for hash in deleted_objects {
+            if kept_objects.contains(hash) || self.external_object_hashes.contains(hash) {
+                continue;
+            }
+            if let Some(&size) = self.object_sizes.get(hash) {
+                freed_objects = freed_objects.saturating_add(size);
+            }
+        }
+
+        let saved = freed_staged.saturating_add(freed_objects);
+        let after = self.total_bytes.saturating_sub(saved);
+        (after, saved)
+    }
+}
+
+fn scan_project_storage_snapshot(root_path: &str, artifact: &str) -> ProjectStorageSnapshot {
+    let log_path = join_path(root_path, strings::MUSIT_VERSION_LOG_RELATIVE_PATH);
+    let Ok(file) = fs::File::open(&log_path) else {
+        return ProjectStorageSnapshot::default();
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut ordinal = 0i64;
+    let mut version_staged_bytes: HashMap<String, u64> = HashMap::new();
+    let mut version_object_hashes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut project_object_hashes: HashSet<String> = HashSet::new();
+    let mut external_object_hashes: HashSet<String> = HashSet::new();
+    let mut seen_staged: HashSet<String> = HashSet::new();
+    let mut raw: Vec<u8> = Vec::new();
+
+    loop {
+        raw.clear();
+        match std::io::BufRead::read_until(&mut reader, b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return ProjectStorageSnapshot::default(),
+        }
+        let Some(obj) = parse_log_line(&raw) else {
+            continue;
+        };
+        let staged_rel = json_str(&obj, "staged");
+        if staged_rel.is_empty() {
+            continue;
+        }
+        let object_hash = json_str(&obj, "object").to_lowercase();
+        if !artifact_equals(&artifact_of_log_line(&obj), artifact) {
+            if !object_hash.is_empty() {
+                external_object_hashes.insert(object_hash);
+            }
+            continue;
+        }
+        ordinal += 1;
+        let version_id = {
+            let v = json_str(&obj, "version");
+            if v.is_empty() {
+                ordinal.to_string()
+            } else {
+                v.to_string()
+            }
+        };
+        let staged_entry = version_staged_bytes.entry(version_id.clone()).or_insert(0);
+        let staged_abs = resolve_staged_path(root_path, staged_rel);
+        if seen_staged.insert(staged_abs.clone()) {
+            let size = fs::metadata(&staged_abs).map(|m| m.len()).unwrap_or(0);
+            *staged_entry = staged_entry.saturating_add(size);
+        }
+        if !object_hash.is_empty() {
+            project_object_hashes.insert(object_hash.clone());
+            version_object_hashes
+                .entry(version_id)
+                .or_default()
+                .push(object_hash);
+        }
+    }
+
+    let musit_root = join_path(root_path, ".musit");
+    let object_store = ObjectStore::new(musit_root);
+    let mut object_sizes: HashMap<String, u64> =
+        HashMap::with_capacity(project_object_hashes.len());
+    let mut total_bytes: u64 = version_staged_bytes
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    for hash in project_object_hashes {
+        let size = object_store
+            .object_path_for_hash(&hash)
+            .and_then(|p| fs::metadata(&p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(size);
+        object_sizes.insert(hash, size);
+    }
+
+    ProjectStorageSnapshot {
+        total_bytes,
+        version_staged_bytes,
+        version_object_hashes,
+        object_sizes,
+        external_object_hashes,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalPrunePreview {
+    pub total_projects: usize,
+    pub affected_projects: usize,
+    pub total_versions: usize,
+    pub keep_versions: usize,
+    pub remove_versions: usize,
+    pub total_storage_bytes: u64,
+    pub estimated_freed_bytes: u64,
+}
+
+/// Per-project/artifact version sizes gathered once across all watched folders
+/// so adjusting the Global Pruner / Storage Saver spinbox previews counts and
+/// estimated storage savings in O(V) with zero disk I/O.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalPruneSnapshot {
+    total_storage_bytes: u64,
+    /// Outer: projects; middle: artifacts per project; inner: oldest-first
+    /// estimated reclaimable bytes per version.
+    per_project_artifacts: Vec<Vec<Vec<u64>>>,
+}
+
+impl GlobalPruneSnapshot {
+    pub fn preview(&self, keep_count: usize) -> GlobalPrunePreview {
+        let keep_limit = keep_count.max(1);
+        let mut out = GlobalPrunePreview {
+            total_projects: self.per_project_artifacts.len(),
+            total_storage_bytes: self.total_storage_bytes,
+            ..GlobalPrunePreview::default()
+        };
+        for artifacts in &self.per_project_artifacts {
+            let mut project_affected = false;
+            for version_sizes in artifacts {
+                let count = version_sizes.len();
+                let kept = count.min(keep_limit);
+                let removed = count.saturating_sub(kept);
+                out.total_versions += count;
+                out.keep_versions += kept;
+                out.remove_versions += removed;
+                if removed > 0 {
+                    project_affected = true;
+                    let freed: u64 = version_sizes
+                        .iter()
+                        .take(removed)
+                        .copied()
+                        .fold(0u64, u64::saturating_add);
+                    out.estimated_freed_bytes = out.estimated_freed_bytes.saturating_add(freed);
+                }
+            }
+            if project_affected {
+                out.affected_projects += 1;
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalPruneResult {
+    pub pruned_versions: usize,
+    pub pruned_projects: usize,
+    pub freed_bytes: u64,
+}
+
+/// Formats a byte count into a compact human-readable string (e.g. `14.2 MB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn normalize_artifact_key(artifact: &str) -> String {
+    let cleaned = artifact.replace('\\', "/");
+    let trimmed = cleaned.trim();
+    if cfg!(any(windows, target_os = "macos")) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn project_tracked_artifacts(project: &DiscoveredProject) -> Vec<&str> {
+    if project.project_files.is_empty() {
+        if project.primary_project_file.is_empty() {
+            Vec::new()
+        } else {
+            vec![project.primary_project_file.as_str()]
+        }
+    } else {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<&str> = Vec::with_capacity(project.project_files.len());
+        for file in &project.project_files {
+            if !file.is_empty() && seen.insert(normalize_artifact_key(file)) {
+                out.push(file.as_str());
+            }
+        }
+        if !project.primary_project_file.is_empty()
+            && seen.insert(normalize_artifact_key(&project.primary_project_file))
+        {
+            out.push(project.primary_project_file.as_str());
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct RootStorageStats {
+    total_bytes: u64,
+    version_reclaimable_bytes_by_artifact: HashMap<String, Vec<u64>>,
+}
+
+#[derive(Default)]
+struct VersionFilesAcc {
+    staged_paths: Vec<String>,
+    object_hashes: Vec<String>,
+}
+
+/// Streams a single `.musit/versions.jsonl` file once, folding multi-file
+/// bundle saves identically to `parse_versions_from_log`, and measures both
+/// total backup disk usage and oldest-first reclaimable bytes per version.
+fn scan_root_storage_stats(root_path: &str) -> RootStorageStats {
+    let log_path = join_path(root_path, strings::MUSIT_VERSION_LOG_RELATIVE_PATH);
+    let Ok(file) = fs::File::open(&log_path) else {
+        return RootStorageStats::default();
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut ordinals: HashMap<String, i64> = HashMap::new();
+    let mut versions_by_artifact: HashMap<String, Vec<VersionFilesAcc>> = HashMap::new();
+    let mut version_idx_by_artifact: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut object_ref_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_staged: HashSet<String> = HashSet::new();
+    let mut raw: Vec<u8> = Vec::new();
+
+    loop {
+        raw.clear();
+        match std::io::BufRead::read_until(&mut reader, b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return RootStorageStats::default(),
+        }
+        let Some(obj) = parse_log_line(&raw) else {
+            continue;
+        };
+        let staged_rel = json_str(&obj, "staged");
+        if staged_rel.is_empty() {
+            continue;
+        }
+        let key = normalize_artifact_key(&artifact_of_log_line(&obj));
+        let ordinal = ordinals.entry(key.clone()).or_insert(0);
+        *ordinal += 1;
+        let version_id = {
+            let v = json_str(&obj, "version");
+            if v.is_empty() {
+                ordinal.to_string()
+            } else {
+                v.to_string()
+            }
+        };
+
+        let idx_map = version_idx_by_artifact.entry(key.clone()).or_default();
+        let list = versions_by_artifact.entry(key).or_default();
+        let idx = *idx_map.entry(version_id).or_insert_with(|| {
+            list.push(VersionFilesAcc::default());
+            list.len() - 1
+        });
+        let acc = &mut list[idx];
+
+        let staged_abs = resolve_staged_path(root_path, staged_rel);
+        if seen_staged.insert(staged_abs.clone()) {
+            acc.staged_paths.push(staged_abs);
+        }
+        let object_hash = json_str(&obj, "object").to_lowercase();
+        if !object_hash.is_empty() {
+            *object_ref_counts.entry(object_hash.clone()).or_insert(0) += 1;
+            acc.object_hashes.push(object_hash);
+        }
+    }
+
+    let musit_root = join_path(root_path, ".musit");
+    let object_store = ObjectStore::new(musit_root);
+    let mut object_sizes: HashMap<String, u64> = HashMap::with_capacity(object_ref_counts.len());
+    let mut total_bytes = 0u64;
+    for hash in object_ref_counts.keys() {
+        let size = object_store
+            .object_path_for_hash(hash)
+            .and_then(|p| fs::metadata(&p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(size);
+        object_sizes.insert(hash.clone(), size);
+    }
+
+    let mut remaining_refs = object_ref_counts;
+    let mut version_reclaimable_bytes_by_artifact: HashMap<String, Vec<u64>> =
+        HashMap::with_capacity(versions_by_artifact.len());
+
+    for (artifact, versions) in versions_by_artifact {
+        let mut reclaimable = Vec::with_capacity(versions.len());
+        for v in versions {
+            let mut version_bytes = 0u64;
+            for staged in &v.staged_paths {
+                let size = fs::metadata(staged).map(|m| m.len()).unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(size);
+                version_bytes = version_bytes.saturating_add(size);
+            }
+            for hash in &v.object_hashes {
+                if let Some(count) = remaining_refs.get_mut(hash) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        let size = object_sizes.get(hash).copied().unwrap_or(0);
+                        version_bytes = version_bytes.saturating_add(size);
+                    }
+                }
+            }
+            reclaimable.push(version_bytes);
+        }
+        version_reclaimable_bytes_by_artifact.insert(artifact, reclaimable);
+    }
+
+    RootStorageStats {
+        total_bytes,
+        version_reclaimable_bytes_by_artifact,
+    }
+}
+
+fn prune_artifact_versions(
+    root_path: &str,
+    artifact: &str,
+    delete_ids: &HashSet<String>,
+) -> (usize, u64) {
+    if delete_ids.is_empty() {
+        return (0, 0);
+    }
+    let log_path = join_path(root_path, strings::MUSIT_VERSION_LOG_RELATIVE_PATH);
+
+    let _log_guard = crate::metadata_store::log_write_guard();
+    let Some(original_lines) = read_log_raw_lines(&log_path) else {
+        return (0, 0);
+    };
+
+    let mut parsed_lines: Vec<Option<Map<String, Value>>> =
+        Vec::with_capacity(original_lines.len());
+    let mut parent_of: HashMap<String, String> = HashMap::new();
+    let mut deleted_staged_paths: Vec<String> = Vec::new();
+    let mut deleted_object_hashes: HashSet<String> = HashSet::new();
+    let mut deleted_line_indexes: HashSet<usize> = HashSet::new();
+    let mut pruned_version_ids: HashSet<String> = HashSet::new();
+    let mut count = 0i64;
+
+    for (i, raw_line) in original_lines.iter().enumerate() {
+        let parsed = parse_log_line(raw_line);
+        if let Some(obj) = &parsed {
+            let obj_staged_path = json_str(obj, "staged");
+            if artifact_equals(&artifact_of_log_line(obj), artifact) && !obj_staged_path.is_empty()
+            {
+                count += 1;
+                let line_version = {
+                    let v = json_str(obj, "version");
+                    if v.is_empty() {
+                        count.to_string()
+                    } else {
+                        v.to_string()
+                    }
+                };
+                parent_of
+                    .entry(line_version.clone())
+                    .or_insert_with(|| json_str(obj, "parent").to_string());
+                if delete_ids.contains(&line_version) {
+                    deleted_staged_paths.push(resolve_staged_path(root_path, obj_staged_path));
+                    let object_hash = json_str(obj, "object");
+                    if !object_hash.is_empty() {
+                        deleted_object_hashes.insert(object_hash.to_lowercase());
+                    }
+                    deleted_line_indexes.insert(i);
+                    pruned_version_ids.insert(line_version);
+                }
+            }
+        }
+        parsed_lines.push(parsed);
+    }
+
+    if deleted_line_indexes.is_empty() {
+        return (0, 0);
+    }
+
+    let resolve_surviving_parent = |start: &str| -> String {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut candidate = start.to_string();
+        while !candidate.is_empty() && visited.insert(candidate.clone()) {
+            if !pruned_version_ids.contains(&candidate) {
+                return candidate;
+            }
+            candidate = parent_of.get(&candidate).cloned().unwrap_or_default();
+        }
+        String::new()
+    };
+
+    let mut kept_lines: Vec<Vec<u8>> =
+        Vec::with_capacity(original_lines.len() - deleted_line_indexes.len());
+    let mut still_referenced_hashes: HashSet<String> = HashSet::new();
+    for (i, raw_line) in original_lines.iter().enumerate() {
+        if deleted_line_indexes.contains(&i) {
+            continue;
+        }
+        let Some(obj) = &parsed_lines[i] else {
+            kept_lines.push(raw_line.clone());
+            continue;
+        };
+
+        let mut rewritten_line: Option<Vec<u8>> = None;
+        if artifact_equals(&artifact_of_log_line(obj), artifact) {
+            let current_parent = json_str(obj, "parent");
+            if !current_parent.is_empty() && pruned_version_ids.contains(current_parent) {
+                let mut updated = obj.clone();
+                let next_parent = resolve_surviving_parent(current_parent);
+                if next_parent.is_empty() {
+                    updated.remove("parent");
+                } else {
+                    updated.insert("parent".to_string(), Value::String(next_parent));
+                }
+                rewritten_line = Some(compact_json_line(&updated));
+            }
+        }
+
+        let object_hash = json_str(obj, "object").to_lowercase();
+        if deleted_object_hashes.contains(&object_hash) {
+            still_referenced_hashes.insert(object_hash);
+        }
+
+        kept_lines.push(rewritten_line.unwrap_or_else(|| raw_line.clone()));
+    }
+
+    if !write_lines_atomically(&log_path, &kept_lines) {
+        return (0, 0);
+    }
+
+    let mut freed_bytes = 0u64;
+    let musit_root = join_path(root_path, ".musit");
+    let staged_root = join_path(root_path, strings::MUSIT_STAGING_RELATIVE_PATH);
+    for staged_path in &deleted_staged_paths {
+        if crate::object_store::is_staged_file(&musit_root, staged_path) {
+            let size = fs::metadata(staged_path).map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(staged_path).is_ok() {
+                freed_bytes = freed_bytes.saturating_add(size);
+                remove_empty_parent_dirs(&parent_path(staged_path), &staged_root);
+            }
+        }
+    }
+
+    let object_store = ObjectStore::new(musit_root);
+    for object_hash in &deleted_object_hashes {
+        if still_referenced_hashes.contains(object_hash) {
+            continue;
+        }
+        if let Some(object_path) = object_store.object_path_for_hash(object_hash)
+            && Path::new(&object_path).exists()
+        {
+            let size = fs::metadata(&object_path).map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&object_path).is_ok() {
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+        }
+    }
+
+    (pruned_version_ids.len(), freed_bytes)
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    fn make_node(id: &str, parent: &str, ts: &str, is_current: bool) -> VersionGraphNode {
+        VersionGraphNode {
+            version: VersionEntry {
+                id: id.to_string(),
+                label: version_label_from_id(id),
+                full_label: format!("v{id}"),
+                timestamp: ts.to_string(),
+                parent: parent.to_string(),
+                is_current,
+                ..VersionEntry::default()
+            },
+            parent_id: parent.to_string(),
+            depth: 0,
+        }
+    }
+
+    #[test]
+    fn select_keeps_newest_and_protects_current_version() {
+        let nodes = vec![
+            make_node("1", "", "2026-01-01 10:00:00", true),
+            make_node("2", "", "2026-01-02 10:00:00", false),
+            make_node("3", "", "2026-01-03 10:00:00", false),
+            make_node("4", "", "2026-01-04 10:00:00", false),
+        ];
+        let kept = select_versions_to_keep(&nodes, 2);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains("1"), "current version must be protected");
+        assert!(kept.contains("4"), "newest version must be kept");
+    }
+
+    #[test]
+    fn preview_reparents_surviving_descendants_across_pruned_ancestors() {
+        let nodes = vec![
+            make_node("1", "", "2026-01-01 10:00:00", true),
+            make_node("1.1", "1", "2026-01-02 10:00:00", false),
+            make_node("1.1.1", "1.1", "2026-01-03 10:00:00", false),
+        ];
+        let keep: HashSet<String> = ["1".to_string(), "1.1.1".to_string()].into();
+        let after = preview_pruned_graph(&nodes, &keep);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].version.id, "1");
+        assert_eq!(after[0].parent_id, "");
+        assert_eq!(after[1].version.id, "1.1.1");
+        assert_eq!(after[1].parent_id, "1");
+        assert_eq!(after[1].depth, 1);
+    }
+
+    #[test]
+    fn global_prune_snapshot_preview_counts_projects_and_estimated_bytes() {
+        let snapshot = GlobalPruneSnapshot {
+            total_storage_bytes: 29_000,
+            per_project_artifacts: vec![
+                vec![vec![1_000; 12]], // loose project: 12 -> keep 5, remove 7 (7000 B)
+                vec![vec![1_000; 3]],  // loose project: 3 -> keep 3, remove 0
+                vec![vec![1_000; 6], vec![1_000; 8]], // bundle with 2 artifacts: remove 1+3 = 4 (4000 B)
+            ],
+        };
+        let preview = snapshot.preview(5);
+        assert_eq!(preview.total_projects, 3);
+        assert_eq!(preview.affected_projects, 2);
+        assert_eq!(preview.total_versions, 29);
+        assert_eq!(preview.keep_versions, 18);
+        assert_eq!(preview.remove_versions, 11);
+        assert_eq!(preview.total_storage_bytes, 29_000);
+        assert_eq!(preview.estimated_freed_bytes, 11_000);
+    }
+
+    #[test]
+    fn scan_root_storage_stats_folds_bundle_saves_and_measures_staged_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        let log_dir = dir.path().join(".musit/versions");
+        let staged_dir = dir.path().join(".musit/staging");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::write(staged_dir.join("1a"), vec![0u8; 400]).unwrap();
+        fs::write(staged_dir.join("1b"), vec![0u8; 600]).unwrap();
+        fs::write(staged_dir.join("2a"), vec![0u8; 500]).unwrap();
+        fs::write(staged_dir.join("b1"), vec![0u8; 300]).unwrap();
+        let lines = [
+            r#"{"artifact":"Song.logicx","path":"Song.logicx/a","staged":".musit/staging/1a","version":"1"}"#,
+            r#"{"artifact":"Song.logicx","path":"Song.logicx/b","staged":".musit/staging/1b","version":"1"}"#,
+            r#"{"artifact":"Song.logicx","path":"Song.logicx/a","staged":".musit/staging/2a","version":"2"}"#,
+            r#"{"artifact":"Beat.als","path":"Beat.als","staged":".musit/staging/b1","version":"1"}"#,
+        ]
+        .join("\n");
+        fs::write(log_dir.join("log.jsonl"), lines).unwrap();
+
+        let stats = scan_root_storage_stats(&root);
+        assert_eq!(stats.total_bytes, 1800);
+        assert_eq!(
+            stats
+                .version_reclaimable_bytes_by_artifact
+                .get(&normalize_artifact_key("Song.logicx")),
+            Some(&vec![1000, 500])
+        );
+        assert_eq!(
+            stats
+                .version_reclaimable_bytes_by_artifact
+                .get(&normalize_artifact_key("Beat.als")),
+            Some(&vec![300])
+        );
+    }
+
+    #[test]
+    fn format_bytes_scales_units_cleanly() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+    }
+
+    #[test]
+    fn project_storage_snapshot_respects_shared_objects() {
+        let snapshot = ProjectStorageSnapshot {
+            total_bytes: 2_500,
+            version_staged_bytes: [
+                ("1".to_string(), 500),
+                ("2".to_string(), 600),
+                ("3".to_string(), 400),
+            ]
+            .into(),
+            version_object_hashes: [
+                ("1".to_string(), vec!["obj_old".to_string()]),
+                ("2".to_string(), vec!["obj_shared".to_string()]),
+                ("3".to_string(), vec!["obj_shared".to_string()]),
+            ]
+            .into(),
+            object_sizes: [
+                ("obj_old".to_string(), 300),
+                ("obj_shared".to_string(), 700),
+            ]
+            .into(),
+            external_object_hashes: HashSet::new(),
+        };
+        // Keeping only v3 frees v1 (500 + 300) and v2 staged (600), NOT obj_shared!
+        let keep: HashSet<String> = ["3".to_string()].into();
+        let (after, saved) = snapshot.preview_after(&keep);
+        assert_eq!(saved, 1_400);
+        assert_eq!(after, 1_100);
     }
 }

@@ -52,6 +52,10 @@ pub struct AppSettings {
     pub log_level: String,
     pub snapshot_retention: i32,
     pub notifications_enabled: bool,
+    pub show_tab_close_buttons: bool,
+    pub storage_saver_enabled: bool,
+    pub storage_saver_keep: i32,
+    pub storage_saved_bytes: u64,
     pub auto_updates_enabled: bool,
     pub color_scheme_mode: String,
     pub language: String,
@@ -67,6 +71,10 @@ impl Default for AppSettings {
             log_level: String::new(),
             snapshot_retention: UNCOMPRESSED_RECENT_VERSIONS,
             notifications_enabled: true,
+            show_tab_close_buttons: false,
+            storage_saver_enabled: false,
+            storage_saver_keep: DEFAULT_STORAGE_SAVER_KEEP,
+            storage_saved_bytes: 0,
             auto_updates_enabled: true,
             color_scheme_mode: String::new(),
             language: "en".to_string(),
@@ -76,8 +84,12 @@ impl Default for AppSettings {
 
 /// The saturation the palette was designed at.
 pub const DEFAULT_THEME_SATURATION: f64 = 1.0;
-/// Twice the designed chroma; the toolkit clips anything past sRGB.
-pub const MAX_THEME_SATURATION: f64 = 2.0;
+
+pub const MIN_STORAGE_SAVER_KEEP: i32 = 1;
+pub const MAX_STORAGE_SAVER_KEEP: i32 = 500;
+pub const DEFAULT_STORAGE_SAVER_KEEP: i32 = 10;
+/// Maximum saturation supported by Vampir 0.4.
+pub const MAX_THEME_SATURATION: f64 = 3.0;
 
 /// `theme_saturation` as the config accepts it: clamped to the range, with
 /// a NaN (a hand-edited file) falling back to the default.
@@ -182,8 +194,7 @@ fn migrate_legacy_config_if_needed(canonical_dir: &str) {
     }
 }
 
-static CONFIG_DIR_OVERRIDE: once_cell::sync::Lazy<std::sync::Mutex<Option<String>>> =
-    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+static CONFIG_DIR_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Test hook: point app config at a temp directory instead of the user's
 /// real `~/Library/Application Support/musit/musit`.
@@ -639,6 +650,19 @@ impl ProjectRegistry {
                 MAX_UNCOMPRESSED_RECENT_VERSIONS,
             );
         }
+        if let Some(value) = root.get("show_tab_close_buttons").and_then(|v| v.as_bool()) {
+            settings.show_tab_close_buttons = value;
+        }
+        if let Some(value) = root.get("storage_saver_enabled").and_then(|v| v.as_bool()) {
+            settings.storage_saver_enabled = value;
+        }
+        if let Some(value) = root.get("storage_saver_keep").and_then(|v| v.as_i64()) {
+            settings.storage_saver_keep =
+                (value as i32).clamp(MIN_STORAGE_SAVER_KEEP, MAX_STORAGE_SAVER_KEEP);
+        }
+        if let Some(value) = root.get("storage_saved_bytes").and_then(|v| v.as_u64()) {
+            settings.storage_saved_bytes = value;
+        }
         if let Some(value) = root.get("notifications_enabled").and_then(|v| v.as_bool()) {
             settings.notifications_enabled = value;
         }
@@ -696,6 +720,26 @@ impl ProjectRegistry {
         root.insert(
             "snapshot_retention".to_string(),
             json!(settings.snapshot_retention),
+        );
+        root.insert(
+            "show_tab_close_buttons".to_string(),
+            json!(settings.show_tab_close_buttons),
+        );
+        root.insert(
+            "storage_saver_enabled".to_string(),
+            json!(settings.storage_saver_enabled),
+        );
+        root.insert(
+            "storage_saver_keep".to_string(),
+            json!(
+                settings
+                    .storage_saver_keep
+                    .clamp(MIN_STORAGE_SAVER_KEEP, MAX_STORAGE_SAVER_KEEP)
+            ),
+        );
+        root.insert(
+            "storage_saved_bytes".to_string(),
+            json!(settings.storage_saved_bytes),
         );
         root.insert(
             "notifications_enabled".to_string(),

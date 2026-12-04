@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::app::{ConfirmAction, ConfirmState, RootView};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use crate::theme::MODAL_EDGE_PADDING;
 use crate::theme::MODAL_PANEL_RADIUS;
 use crate::ui::controls::{
@@ -17,8 +17,13 @@ use crate::ui::controls::{
 use crate::ui::onboarding::{LAYOUTS, layout_choices};
 use vampir::{DialogButton, dialog, radio_group};
 
-/// Settings panel width/height rule.
-fn popup_size(window: &Window, min: (f32, f32), max: (f32, f32), pref: (f32, f32)) -> (f32, f32) {
+/// Modal panel width/height rule.
+pub(crate) fn popup_size(
+    window: &Window,
+    min: (f32, f32),
+    max: (f32, f32),
+    pref: (f32, f32),
+) -> (f32, f32) {
     let viewport = window.viewport_size();
     let available_w = (f32::from(viewport.width) - MODAL_EDGE_PADDING).max(0.0);
     let available_h = (f32::from(viewport.height) - MODAL_EDGE_PADDING).max(0.0);
@@ -26,6 +31,31 @@ fn popup_size(window: &Window, min: (f32, f32), max: (f32, f32), pref: (f32, f32
         available_w.min(min.0.max(max.0.min(pref.0))),
         available_h.min(min.1.max(max.1.min(pref.1))),
     )
+}
+
+/// Window-space rectangle of the Settings panel when it is open and fully
+/// opaque, so background canvases can skip painting completely hidden regions.
+pub(crate) fn settings_opaque_bounds(
+    settings_open: bool,
+    enter_at: Option<std::time::Instant>,
+    exit_at: Option<std::time::Instant>,
+    window: &Window,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    if !settings_open {
+        return None;
+    }
+    let (opacity, _) = modal_opacity(enter_at, exit_at);
+    if opacity < 0.999 {
+        return None;
+    }
+    let viewport = window.viewport_size();
+    let (w, h) = popup_size(window, (560.0, 480.0), (760.0, 720.0), (680.0, 640.0));
+    let left = ((f32::from(viewport.width) - w) * 0.5).max(0.0);
+    let top = ((f32::from(viewport.height) - h) * 0.5).max(0.0);
+    Some(gpui::Bounds::new(
+        gpui::point(px(left), px(top)),
+        gpui::size(px(w), px(h)),
+    ))
 }
 
 impl RootView {
@@ -56,6 +86,29 @@ impl RootView {
                     .bg(theme.modal_scrim)
                     .opacity(scrim_opacity)
                     .occlude()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            if this.controls.dragging_anything() || this.dialog_showing() {
+                                return;
+                            }
+                            const SETTINGS_COMBOS: [&str; 4] = [
+                                "language-settings",
+                                "sort-settings",
+                                "log-level",
+                                "color-scheme",
+                            ];
+                            if SETTINGS_COMBOS
+                                .iter()
+                                .any(|&id| this.controls.is_combo_open(id))
+                                || this.controls.take_combo_dismissal().is_some()
+                            {
+                                this.close_combo();
+                            } else {
+                                this.request_close_settings(cx);
+                            }
+                        }),
+                    )
                     .on_mouse_move(cx.listener(
                         |this, event: &gpui::MouseMoveEvent, _window, cx| {
                             this.global_mouse_move(event, cx);
@@ -72,6 +125,10 @@ impl RootView {
             layers.push(self.render_settings_modal(window, cx).into_any_element());
         }
 
+        if self.pruner.is_some() {
+            layers.extend(self.render_pruner_layer(window, cx));
+        }
+
         // The dialogs bring their own scrim and fade, and are deferred, so
         // one opened from the settings panel paints over it.
         layers.extend(self.render_layout_dialog(cx));
@@ -80,9 +137,9 @@ impl RootView {
         layers
     }
 
-    /// Centers the settings panel; opacity fade on enter/exit applied once to
+    /// Centers a modal panel; opacity fade on enter/exit applied once to
     /// the whole panel (chrome + content).
-    fn popup_frame(
+    pub(crate) fn popup_frame(
         &self,
         id: &'static str,
         size: (f32, f32),
@@ -153,53 +210,109 @@ impl RootView {
         .to_string();
         let launch_supported = self.backend.launch_at_startup_supported();
         let launch_at_startup = self.backend.launch_at_startup();
-        let sort_options = vec![
-            tr("sort.name").to_string(),
-            tr("sort.last_opened").to_string(),
-        ];
+        let (sort_options, log_options, scheme_options, language_options) = {
+            let metrics = self.ensure_ui_metrics(window);
+            (
+                metrics.sort_options.clone(),
+                metrics.log_options.clone(),
+                metrics.scheme_options.clone(),
+                metrics.language_options.clone(),
+            )
+        };
         let sort_index = if self.backend.sort_mode() == "Last Opened" {
             1
         } else {
             0
         };
-        let log_options = vec![tr("log.info").to_string(), tr("log.debug").to_string()];
         let log_index = if self.backend.log_level() == "Debug" {
             1
         } else {
             0
         };
-        let scheme_options = vec![
-            tr("appearance.system").to_string(),
-            tr("appearance.light").to_string(),
-            tr("appearance.dark").to_string(),
-        ];
         let scheme_index = match self.backend.color_scheme_mode_string() {
             "Light" => 1,
             "Dark" => 2,
             _ => 0,
         };
-        let language_options = crate::i18n::LANGUAGE_NAMES.map(str::to_string);
         let language_index = crate::i18n::language_index(self.backend.language());
         let dev_details = self.show_dev_details();
         let retention = self.backend.snapshot_retention();
         let retention_edit = self.retention_input.clone();
+        let storage_saver_enabled = self.backend.storage_saver_enabled();
+        let storage_saved_bytes = self.backend.storage_saved_bytes();
+        let global_keep = self.backend.storage_saver_keep().clamp(1, 500);
+        let global_keep_edit = self.global_pruner_keep_input.clone();
+        let global_preview = self.global_prune_snapshot.preview(global_keep as usize);
+        let estimated_freed_text =
+            musit_core::backend::format_bytes(global_preview.estimated_freed_bytes);
+        let storage_used_text =
+            musit_core::backend::format_bytes(global_preview.total_storage_bytes);
+        let storage_info = if storage_saved_bytes > 0 {
+            let saved_text = musit_core::backend::format_bytes(storage_saved_bytes);
+            tr_args(
+                "settings.storage_info_with_saved",
+                &[("used", &storage_used_text), ("saved", &saved_text)],
+            )
+        } else {
+            tr_args(
+                "settings.storage_info_used",
+                &[("used", &storage_used_text)],
+            )
+        };
+        let global_summary = if global_preview.total_projects == 0 {
+            tr("settings.global_pruner_empty").to_string()
+        } else if global_preview.remove_versions > 0 {
+            tr_args(
+                "settings.global_pruner_summary",
+                &[
+                    ("remove", &global_preview.remove_versions.to_string()),
+                    ("projects", &global_preview.affected_projects.to_string()),
+                    ("keep", &global_preview.keep_versions.to_string()),
+                    ("total", &global_preview.total_versions.to_string()),
+                    ("size", &estimated_freed_text),
+                ],
+            )
+        } else {
+            tr_args(
+                "settings.global_pruner_none",
+                &[
+                    ("total", &global_preview.total_versions.to_string()),
+                    ("projects", &global_preview.total_projects.to_string()),
+                ],
+            )
+        };
+        let global_prune_label = if global_preview.remove_versions > 0 {
+            tr_args(
+                "pruner.apply",
+                &[("count", &global_preview.remove_versions.to_string())],
+            )
+        } else {
+            tr("pruner.nothing_to_prune").to_string()
+        };
         let notifications = self.backend.notifications_enabled();
         let hue_value = self.backend.theme_hue();
         let saturation_percent = (self.backend.theme_saturation() * 100.0).round() as i64;
 
-        let section_label = move |text: &str| {
+        let section_label = move |text: &'static str| {
             div()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme.vm_text_primary)
-                .child(SharedString::from(text.to_string()))
+                .child(SharedString::new_static(text))
         };
-        let meta_label = move |text: &str| {
+        let meta_label = move |text: &'static str| {
             div()
                 .text_size(px(12.0))
                 .line_height(px(16.0))
                 .text_color(theme.vm_text_meta)
-                .child(SharedString::from(text.to_string()))
+                .child(SharedString::new_static(text))
+        };
+        let meta_text = move |text: String| {
+            div()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(theme.vm_text_meta)
+                .child(SharedString::from(text))
         };
 
         let content = div()
@@ -222,7 +335,7 @@ impl RootView {
                             .child(tr("settings.title")),
                     )
                     .child(div().flex_1())
-                    .child(div().w(px(88.0)).child(panel_button(
+                    .child(div().flex_none().min_w(px(88.0)).child(panel_button(
                         "settings-close",
                         tr("common.close"),
                         ButtonVariant::Soft,
@@ -278,11 +391,11 @@ impl RootView {
                                             .flex_col()
                                             .gap(px(8.0))
                                             .child(section_label(tr("settings.projects_folder")))
-                                            .child(meta_label(if folder_path.is_empty() {
-                                                tr("settings.no_folder")
+                                            .child(if folder_path.is_empty() {
+                                                meta_label(tr("settings.no_folder"))
                                             } else {
-                                                &folder_path
-                                            }))
+                                                meta_text(folder_path.clone())
+                                            })
                                             .child(panel_button(
                                                 "choose-folder",
                                                 if has_folder {
@@ -549,6 +662,14 @@ impl RootView {
                                             )),
                                     )
                                     .child(divider(&theme))
+                                    .child(div().flex().items_center().gap(px(12.0))
+                                        .child(div().flex_1().child(section_label(tr("settings.tab_close_buttons"))))
+                                        .child(themed_switch("tab-close-buttons", self.backend.show_tab_close_buttons(), true, &theme, self, cx,
+                                            |this, checked, _window, cx| {
+                                                this.backend.set_show_tab_close_buttons(checked);
+                                                cx.notify();
+                                            })))
+                                    .child(divider(&theme))
                                     // Appearance.
                                     .child(
                                         div()
@@ -635,6 +756,134 @@ impl RootView {
                                                     .border_1()
                                                     .border_color(theme.vm_border),
                                             ),
+                                    )
+                                    .child(divider(&theme))
+                                    // Storage saver & global version pruner.
+                                    .child(
+                                        div()
+                                            .rounded(px(10.0))
+                                            .bg(theme.vm_panel)
+                                            .border_1()
+                                            .border_color(theme.vm_border)
+                                            .p(px(10.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(4.0))
+                                                            .child(section_label(tr(
+                                                                "settings.storage_saver",
+                                                            )))
+                                                            .child(meta_label(tr(
+                                                                "settings.storage_saver_detail",
+                                                            ))),
+                                                    )
+                                                    .child(themed_switch(
+                                                        "storage-saver-switch",
+                                                        storage_saver_enabled,
+                                                        true,
+                                                        &theme,
+                                                        self,
+                                                        cx,
+                                                        |this, checked, _w, cx| {
+                                                            this.backend
+                                                                .set_storage_saver_enabled(checked);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(divider(&theme))
+                                            .child(section_label(tr("settings.global_pruner")))
+                                            .child(meta_label(tr("settings.global_pruner_detail")))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap(px(10.0))
+                                                    .child(themed_spinbox(
+                                                        "global-pruner-keep",
+                                                        SpinboxSettings {
+                                                            value: global_keep,
+                                                            min: 1,
+                                                            max: 500,
+                                                            enabled: true,
+                                                        },
+                                                        &global_keep_edit,
+                                                        &theme,
+                                                        cx,
+                                                        |this, value, _w, cx| {
+                                                            this.backend
+                                                                .set_storage_saver_keep(value);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(meta_label(tr(
+                                                        "settings.global_pruner_keep",
+                                                    )))
+                                                    .child(div().flex_1())
+                                                    .child(panel_button(
+                                                        "global-prune-apply",
+                                                        &global_prune_label,
+                                                        ButtonVariant::Danger,
+                                                        global_preview.remove_versions > 0,
+                                                        &theme,
+                                                        cx,
+                                                        |this, _w, cx| {
+                                                            let keep_count = this
+                                                                .backend
+                                                                .storage_saver_keep()
+                                                                .clamp(1, 500)
+                                                                as usize;
+                                                            let preview = this
+                                                                .global_prune_snapshot
+                                                                .preview(keep_count);
+                                                            if preview.remove_versions == 0 {
+                                                                return;
+                                                            }
+                                                            let count_s =
+                                                                preview.remove_versions.to_string();
+                                                            let projects_s = preview
+                                                                .affected_projects
+                                                                .to_string();
+                                                            let keep_s = keep_count.to_string();
+                                                            this.open_confirm(ConfirmState {
+                                                                title: tr(
+                                                                    "dialog.global_prune_title",
+                                                                )
+                                                                .to_string(),
+                                                                message: tr_args(
+                                                                    "dialog.global_prune_message",
+                                                                    &[
+                                                                        ("count", &count_s),
+                                                                        ("projects", &projects_s),
+                                                                        ("keep", &keep_s),
+                                                                    ],
+                                                                ),
+                                                                confirm_text: tr_args(
+                                                                    "pruner.apply",
+                                                                    &[("count", &count_s)],
+                                                                ),
+                                                                danger: true,
+                                                                action: ConfirmAction::GlobalPrune(
+                                                                    keep_count,
+                                                                ),
+                                                            });
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(meta_text(global_summary))
+                                            .child(meta_text(storage_info)),
                                     )
                                     .child(divider(&theme))
                                     // Support zone.

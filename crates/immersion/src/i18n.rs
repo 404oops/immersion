@@ -160,9 +160,12 @@ mod tests {
             include_str!("main.rs"),
             include_str!("app.rs"),
             include_str!("platform/mac.rs"),
+            include_str!("platform/linux.rs"),
+            include_str!("ui/context_menus.rs"),
             include_str!("ui/main_view.rs"),
             include_str!("ui/modals.rs"),
             include_str!("ui/onboarding.rs"),
+            include_str!("ui/pruner.rs"),
             include_str!("ui/version_manager.rs"),
             include_str!("i18n.rs"),
         ];
