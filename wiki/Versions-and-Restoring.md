@@ -37,7 +37,9 @@ Select a version, choose **Delete** in the details panel (or right-click the ver
 
 Right-click a project in the project list or a node in the version graph and choose **Manage Versions…** to trim older backups in bulk.
 
-The **Manage Versions** window shows two side-by-side graph previews: **Before** on the left and **After** on the right, with the backup counts underneath each pane. Adjust **Backups to keep** to see how many versions will stay and how many older versions will be removed. The current version is always kept. Select **Prune** to permanently delete the older versions (this cannot be undone), or choose **Cancel**, click outside the window, or press **Escape** to close without making changes.
+The **Manage Versions** window shows two side-by-side graph previews: **Before** on the left and **After** on the right, with the backup counts and storage sizes underneath each pane (including how much space will be freed). Adjust **Backups to keep** to see how many versions will stay and how many older versions will be removed. The current version is always kept. Select **Prune** to permanently delete the older versions (this cannot be undone), or choose **Cancel**, click outside the window, or press **Escape** to close without making changes.
+
+![Manage Versions modal showing side-by-side Before and After version graphs with backup counts and storage savings](images/immersion-pruner.png)
 
 To prune older backups across all watched folders at once, open **Options → Global version pruner**, set how many backups to keep per project, review the preview counts and estimated storage freed, and confirm. You can also turn on **Options → Storage saver** to automatically prune older versions after each new save using that same keep limit while tracking total space saved.
 
