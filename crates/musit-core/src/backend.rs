@@ -887,6 +887,31 @@ pub(crate) fn migrate_misrouted_history(source_root: &str, destination_root: &st
 
 // ---- AppBackend -------------------------------------------------------------
 
+#[derive(Clone)]
+struct MsgSender {
+    tx: Sender<BackendMsg>,
+    wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl MsgSender {
+    fn new(tx: Sender<BackendMsg>) -> Self {
+        Self {
+            tx,
+            wake: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn send(&self, msg: BackendMsg) -> Result<(), mpsc::SendError<BackendMsg>> {
+        let result = self.tx.send(msg);
+        if result.is_ok()
+            && let Some(wake) = self.wake.lock().ok().and_then(|guard| guard.clone())
+        {
+            wake();
+        }
+        result
+    }
+}
+
 pub struct AppBackend {
     status_message: String,
     // Configured projects folders; the UI shows one at a time via tabs, but
@@ -981,7 +1006,7 @@ pub struct AppBackend {
 
     platform: PlatformHooks,
 
-    msg_tx: Sender<BackendMsg>,
+    msg_tx: MsgSender,
     msg_rx: Receiver<BackendMsg>,
     events: Vec<BackendEvent>,
 }
@@ -992,7 +1017,8 @@ impl AppBackend {
     }
 
     pub fn with_platform(platform: PlatformHooks) -> Self {
-        let (msg_tx, msg_rx) = mpsc::channel();
+        let (tx, msg_rx) = mpsc::channel();
+        let msg_tx = MsgSender::new(tx);
         let project_registry = ProjectRegistry;
         let versioning = {
             let reply_tx = msg_tx.clone();
@@ -1417,6 +1443,14 @@ impl AppBackend {
     /// Drains cross-thread work and due timers. Returns whether anything is
     /// in progress, so the host can poll quickly while busy and back off to
     /// a slow cadence when idle (a background app should not wake the CPU).
+    /// Registers a callback invoked from background worker threads whenever
+    /// a message is queued for [`Self::process_pending`].
+    pub fn set_wake_callback(&self, wake: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.msg_tx.wake.lock() {
+            *guard = Some(Arc::new(wake));
+        }
+    }
+
     pub fn process_pending(&mut self) -> bool {
         let mut busy = false;
         while let Ok(msg) = self.msg_rx.try_recv() {

@@ -397,6 +397,7 @@ impl RootView {
                 self.widget_context(cx),
                 |this, index, _window, cx| {
                     // A click on another tab ends a rename.
+                    let previous_folder = this.backend.active_folder_index();
                     if this
                         .renaming_tab
                         .is_some_and(|renaming| renaming != index as i32)
@@ -405,6 +406,10 @@ impl RootView {
                     }
                     this.pending_select_latest = true;
                     this.backend.set_active_folder_index(index as i32);
+                    if index as i32 != previous_folder {
+                        this.reset_tab_scroll();
+                    }
+                    this.pump(cx);
                     cx.notify();
                 },
                 |this, index, _window, cx| {
@@ -608,9 +613,11 @@ impl RootView {
                                 &sort_options,
                                 Some(combo_width),
                                 cx,
-                                |this, index, _window, _cx| {
+                                |this, index, _window, cx| {
                                     let mode = if index == 1 { "Last Opened" } else { "Name" };
                                     this.backend.set_sort_mode(mode);
+                                    this.pump(cx);
+                                    cx.notify();
                                 },
                             )),
                     ),

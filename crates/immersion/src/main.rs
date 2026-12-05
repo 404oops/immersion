@@ -12,8 +12,8 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncApp, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions,
-    actions, prelude::*, px, size,
+    App, AsyncApp, Bounds, KeyBinding, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowHandle, WindowOptions, actions, prelude::*, px, size,
 };
 #[cfg(target_os = "macos")]
 use gpui::{Menu, MenuItem as OsMenuItem, OsAction, SystemMenuType};
@@ -63,11 +63,12 @@ fn set_localized_menus(cx: &App) {
 /// Non-destructively dismisses any open modals/dialogs so reopening the window
 /// always returns to a clean main view. Returns whether the OS window should
 /// proceed with closing.
-fn close_or_hide_main_window(cx: &mut App) -> bool {
-    MAIN_WINDOW.with(|slot| {
-        if let Some(handle) = slot.borrow().as_ref()
-            && let Ok(entity) = handle.entity(cx)
-        {
+fn close_or_hide_main_window(window: Option<&mut Window>, cx: &mut App) -> bool {
+    // Use MAIN_VIEW rather than WindowHandle::entity(cx): Cmd/Ctrl+W and
+    // on_window_should_close run while the main window is already borrowed on
+    // the stack, where App::read_window panics.
+    MAIN_VIEW.with(|slot| {
+        if let Some(entity) = slot.borrow().as_ref().and_then(WeakEntity::upgrade) {
             entity.update(cx, |view, cx| view.dismiss_transient_overlays(cx));
         }
     });
@@ -82,11 +83,18 @@ fn close_or_hide_main_window(cx: &mut App) -> bool {
         false
     } else if cfg!(target_os = "linux") && platform::status_item_available() {
         if !platform::hide_main_window() {
-            MAIN_WINDOW.with(|slot| {
-                if let Some(handle) = slot.borrow().as_ref() {
-                    let _ = handle.update(cx, |_view, win, _cx| win.minimize_window());
-                }
-            });
+            if let Some(win) = window {
+                win.minimize_window();
+            } else {
+                // Defer until the current event dispatch returns the window to cx.
+                cx.defer(|cx| {
+                    MAIN_WINDOW.with(|slot| {
+                        if let Some(handle) = slot.borrow().as_ref() {
+                            let _ = handle.update(cx, |_view, win, _cx| win.minimize_window());
+                        }
+                    });
+                });
+            }
         }
         APP_HIDDEN.with(|hidden| hidden.set(true));
         false
@@ -98,6 +106,7 @@ fn close_or_hide_main_window(cx: &mut App) -> bool {
 
 thread_local! {
     static MAIN_WINDOW: RefCell<Option<WindowHandle<app::RootView>>> = const { RefCell::new(None) };
+    static MAIN_VIEW: RefCell<Option<WeakEntity<app::RootView>>> = const { RefCell::new(None) };
     // Whether the app is hidden in the menu bar (window closed / agent mode).
     static APP_HIDDEN: Cell<bool> = const { Cell::new(false) };
     // Whether a Linux login launch is still waiting to withdraw the window.
@@ -120,10 +129,8 @@ fn present_main_window(cx: &mut App) {
     APP_HIDDEN.with(|hidden| hidden.set(false));
     #[cfg(target_os = "linux")]
     LOGIN_HIDE_PENDING.with(|pending| pending.set(false));
-    MAIN_WINDOW.with(|window| {
-        if let Some(handle) = window.borrow().as_ref()
-            && let Ok(entity) = handle.entity(cx)
-        {
+    MAIN_VIEW.with(|slot| {
+        if let Some(entity) = slot.borrow().as_ref().and_then(WeakEntity::upgrade) {
             entity.update(cx, |view, cx| {
                 view.pump(cx);
             });
@@ -211,7 +218,7 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &CloseWindow, cx| {
-            close_or_hide_main_window(cx);
+            close_or_hide_main_window(None, cx);
         });
 
         #[cfg(target_os = "macos")]
@@ -230,9 +237,9 @@ fn main() {
         // hang off the quit hook: flush debounced settings and remove the
         // single-instance endpoint.
         cx.on_app_quit(|cx| {
-            MAIN_WINDOW.with(|window| {
-                if let Some(handle) = window.borrow().as_ref() {
-                    let _ = handle.update(cx, |view, _win, _cx| view.flush_before_quit());
+            MAIN_VIEW.with(|slot| {
+                if let Some(entity) = slot.borrow().as_ref().and_then(WeakEntity::upgrade) {
+                    entity.update(cx, |view, _cx| view.flush_before_quit());
                 }
             });
             single_instance::cleanup();
@@ -257,13 +264,17 @@ fn main() {
             icon: LINUX_ICON.window_icon(),
             ..options
         };
+        let mut root_view: Option<WeakEntity<app::RootView>> = None;
         let window = cx
             .open_window(options, |window, cx| {
-                cx.new(|cx| app::RootView::new(window, cx))
+                let view = cx.new(|cx| app::RootView::new(window, cx));
+                root_view = Some(view.downgrade());
+                view
             })
             .expect("failed to open main window");
 
         MAIN_WINDOW.with(|slot| *slot.borrow_mut() = Some(window));
+        MAIN_VIEW.with(|slot| *slot.borrow_mut() = root_view);
         // Take ownership of the NSWindow for animated hide/show.
         platform::adopt_main_window("Immersion");
         #[cfg(target_os = "linux")]
@@ -276,7 +287,7 @@ fn main() {
         // if that fails.
         window
             .update(cx, |_view, win, cx| {
-                win.on_window_should_close(cx, |_win, cx| close_or_hide_main_window(cx));
+                win.on_window_should_close(cx, |win, cx| close_or_hide_main_window(Some(win), cx));
             })
             .ok();
 

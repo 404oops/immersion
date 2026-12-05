@@ -155,6 +155,7 @@ impl RootView {
                     (Action::Open, Target::Version { id, .. }) => {
                         self.pending_select_latest = true;
                         self.backend.restore_version_by_id(id);
+                        self.pump(cx);
                     }
                     (Action::Delete, Target::Version { id, .. }) => self.open_confirm(
                         crate::ui::modals::delete_version_confirm(id, self.show_dev_details()),

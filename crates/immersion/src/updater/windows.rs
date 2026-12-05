@@ -1,6 +1,7 @@
 //! Per-user NSIS upgrades. A copied helper owns the single-instance guard
 //! during installation, so neither the installer nor helper locks the app exe.
 
+use super::UpdateStatus;
 use super::manifest::{self, Manifest, Result, bounded};
 use crate::platform::single_instance::{self, InstanceGuard};
 use std::fs::{self, File};
@@ -67,6 +68,11 @@ fn download() -> Result<()> {
     let root = root()?;
     fs::create_dir_all(&root)?;
     if root.join("pending").exists() {
+        if let Ok(m) = staged(&root.join("pending")) {
+            super::set_status(UpdateStatus::ReadyToInstall {
+                version: Some(m.version),
+            });
+        }
         return Ok(());
     }
     let client = reqwest::blocking::Client::builder()
@@ -100,6 +106,9 @@ fn download() -> Result<()> {
         return Ok(());
     }
     m.validate(target(), CURRENT)?;
+    super::set_status(UpdateStatus::Downloading {
+        version: Some(m.version.clone()),
+    });
     let temp = tempfile::Builder::new()
         .prefix("download-")
         .tempdir_in(&root)?;
@@ -122,10 +131,14 @@ fn download() -> Result<()> {
     fs::write(temp.path().join("manifest.sig"), sig)?;
     // Disabling during a download discards it rather than staging an update.
     if super::disabled() {
+        super::clear_downloading();
         return Ok(());
     }
     // An incomplete download never becomes an installable pending update.
     fs::rename(temp.path(), root.join("pending"))?;
+    super::set_status(UpdateStatus::ReadyToInstall {
+        version: Some(m.version),
+    });
     Ok(())
 }
 
@@ -137,12 +150,17 @@ pub fn start() {
         return;
     }
     // Old copied helpers are no longer locked after their process exits.
-    if let Ok(root) = root()
-        && let Ok(entries) = fs::read_dir(root)
-    {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("helper-") {
-                let _ = fs::remove_dir_all(entry.path());
+    if let Ok(root) = root() {
+        if let Ok(m) = staged(&root.join("pending")) {
+            super::set_status(UpdateStatus::ReadyToInstall {
+                version: Some(m.version),
+            });
+        }
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("helper-") {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
         }
     }
@@ -152,6 +170,7 @@ pub fn start() {
             loop {
                 if !super::disabled() {
                     if let Err(error) = download() {
+                        super::clear_downloading();
                         eprintln!("Immersion update download: {error}");
                     }
                 }

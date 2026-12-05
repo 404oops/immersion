@@ -523,6 +523,66 @@ impl RootView {
                                                         )),
                                                 )
                                                 .child(meta_label(tr("settings.auto_updates_detail")).w_full().whitespace_normal())
+                                                .when_some(
+                                                    match crate::updater::status() {
+                                                        crate::updater::UpdateStatus::None => None,
+                                                        crate::updater::UpdateStatus::Downloading { version } => Some(
+                                                            match version.as_deref() {
+                                                                Some(version) => tr_args(
+                                                                    "settings.auto_updates_downloading_version",
+                                                                    &[("version", version)],
+                                                                ),
+                                                                None => tr("settings.auto_updates_downloading").to_string(),
+                                                            },
+                                                        ),
+                                                        crate::updater::UpdateStatus::ReadyToInstall { version } => Some(
+                                                            match version.as_deref() {
+                                                                Some(version) => tr_args(
+                                                                    "settings.auto_updates_ready_version",
+                                                                    &[("version", version)],
+                                                                ),
+                                                                None => tr("settings.auto_updates_ready").to_string(),
+                                                            },
+                                                        ),
+                                                    },
+                                                    |el, notice| {
+                                                        let mut banner_bg = theme.accent;
+                                                        banner_bg.alpha = if theme.is_dark_mode { 0.16 } else { 0.12 };
+                                                        let mut banner_border = theme.accent;
+                                                        banner_border.alpha = if theme.is_dark_mode { 0.42 } else { 0.35 };
+                                                        el.child(
+                                                            div()
+                                                                .mt(px(4.0))
+                                                                .w_full()
+                                                                .px(px(10.0))
+                                                                .py(px(8.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(banner_bg)
+                                                                .border_1()
+                                                                .border_color(banner_border)
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(8.0))
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(7.0))
+                                                                        .h(px(7.0))
+                                                                        .rounded_full()
+                                                                        .flex_none()
+                                                                        .bg(theme.accent),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .text_size(px(12.0))
+                                                                        .text_color(theme.text_primary)
+                                                                        .whitespace_normal()
+                                                                        .child(notice),
+                                                                ),
+                                                        )
+                                                    },
+                                                )
                                                 .when(self.settings_updates_externally_disabled, |el| {
                                                     el.child(meta_label(tr("settings.auto_updates_disabled")).w_full().whitespace_normal())
                                                 })

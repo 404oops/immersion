@@ -514,15 +514,53 @@ impl RootView {
                 input.on_change = Some(Box::new(move |text, cx| {
                     let text = text.to_string();
                     if let Some(root) = weak.upgrade() {
-                        root.update(cx, |root, _| root.backend.set_search_text(&text));
+                        root.update(cx, |root, cx| {
+                            root.backend.set_search_text(&text);
+                            cx.notify();
+                            // Drain queued selection/graph events on the next
+                            // microtask once search_input is no longer borrowed.
+                            cx.spawn(async move |this, cx| {
+                                let _ = this.update(cx, |root, cx| {
+                                    root.pump(cx);
+                                });
+                            })
+                            .detach();
+                        });
                     }
                 }));
             });
         }
 
-        // Adaptive backend pump: polls fast (50 ms) while scans, saves, or
-        // monitoring init are in flight, relaxes to 250 ms when idle and
-        // visible, and drops to 1 s when hidden in the menu bar / tray.
+        // Event-driven wake from background worker threads (version loads,
+        // scans, saves) so UI updates land immediately instead of waiting for
+        // the next idle pump tick. A bounded(1) channel coalesces bursts.
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        backend.set_wake_callback(move || {
+            let _ = wake_tx.try_send(());
+        });
+        cx.spawn(async move |this, cx| {
+            let mut rx = wake_rx;
+            loop {
+                let next = cx
+                    .background_executor()
+                    .spawn(async move { rx.recv().ok().map(|()| rx) })
+                    .await;
+                let Some(returned) = next else {
+                    break;
+                };
+                rx = returned;
+                if this
+                    .update(cx, |root: &mut RootView, cx| root.pump(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Adaptive backend pump: handles debounced settings persistence and
+        // acts as a safety net alongside the event-driven worker wakeup.
         cx.spawn(async move |this, cx| {
             let mut interval = Duration::from_millis(50);
             loop {
@@ -1034,6 +1072,19 @@ impl RootView {
         self.layout_dialog.selected_layout = layout.to_string();
     }
 
+    /// Resets per-tab scroll positions (project list and version graph) so
+    /// switching folder tabs always starts at the top/origin.
+    pub(crate) fn reset_tab_scroll(&mut self) {
+        self.project_list_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        self.graph_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        self.graph_pan = None;
+    }
+
     /// Row click: select the project. The graph/details load once via the
     /// queued SelectedProject* events (no synchronous duplicate refresh).
     pub fn select_project(&mut self, visible_index: i32, cx: &mut Context<Self>) {
@@ -1053,6 +1104,7 @@ impl RootView {
                 .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
         }
         self.backend.set_selected_project_index(visible_index);
+        self.pump(cx);
         cx.notify();
     }
 
@@ -1498,11 +1550,14 @@ impl RootView {
                 }
                 ConfirmAction::Noop => {}
                 ConfirmAction::RemoveFolder(index) => {
+                    let index = *index;
                     self.pending_select_latest = true;
-                    self.backend.remove_projects_folder(*index);
+                    self.reset_tab_scroll();
+                    self.backend.remove_projects_folder(index);
                 }
             }
         }
+        self.pump(cx);
         cx.notify();
     }
 }

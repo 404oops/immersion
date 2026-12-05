@@ -778,6 +778,7 @@ impl RootView {
                         this.graph_pan = None;
                         this.pending_select_latest = true;
                         this.backend.restore_version_by_id(&version_id);
+                        this.pump(cx);
                     } else {
                         this.pending_node_click = Some(version_id.clone());
                     }
@@ -975,6 +976,7 @@ impl RootView {
                                                                         .set_selected_project_primary_file(
                                                                             &file,
                                                                         );
+                                                                    this.pump(cx);
                                                                 }
                                                                 cx.notify();
                                                             },
@@ -1168,6 +1170,7 @@ impl RootView {
                                             // The backend event refreshes the graph.
                                             this.backend.save_version_note(&version_id, &note);
                                             this.version_note_loaded = note;
+                                            this.pump(cx);
                                             cx.notify();
                                         },
                                     )))
@@ -1182,6 +1185,7 @@ impl RootView {
                                             let version_id = this.vm_selected_id.clone();
                                             this.pending_select_latest = true;
                                             this.backend.restore_version_by_id(&version_id);
+                                            this.pump(cx);
                                             cx.notify();
                                         },
                                     ))),

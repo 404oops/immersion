@@ -1,4 +1,5 @@
 //! Sparkle is loaded only from a packaged application's signed bundle.
+use super::UpdateStatus;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -10,6 +11,19 @@ thread_local! {
     static DELEGATE: RefCell<Option<Retained<UpdateDelegate>>> = const { RefCell::new(None) };
 }
 
+unsafe fn item_version(item: &AnyObject) -> Option<String> {
+    let display: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
+    if let Some(s) = display.map(|s| s.to_string())
+        && !s.trim().is_empty()
+    {
+        return Some(s.trim().to_string());
+    }
+    let version: Option<Retained<NSString>> = unsafe { msg_send![item, versionString] };
+    version
+        .map(|s| s.to_string().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -19,14 +33,29 @@ define_class!(
     unsafe impl NSObjectProtocol for UpdateDelegate {}
 
     impl UpdateDelegate {
+        #[unsafe(method(updater:didFindValidUpdate:))]
+        fn did_find_valid_update(&self, _updater: &AnyObject, item: &AnyObject) {
+            let version = unsafe { item_version(item) };
+            super::set_status(UpdateStatus::Downloading { version });
+        }
+
+        #[unsafe(method(updaterDidNotFindUpdate:))]
+        fn did_not_find_update(&self, _updater: &AnyObject) {
+            super::clear_downloading();
+        }
+
         // Take ownership of scheduling without invoking the immediate handler.
         // Sparkle still installs on normal termination, and won't later ask the
         // user to restart an app that is monitoring projects in the background.
         #[unsafe(method(updater:willInstallUpdateOnQuit:immediateInstallationBlock:))]
         fn install_on_quit(
-            &self, _updater: &AnyObject, _item: &AnyObject,
+            &self, _updater: &AnyObject, item: &AnyObject,
             _handler: &block2::Block<dyn Fn()>,
-        ) -> bool { true }
+        ) -> bool {
+            let version = unsafe { item_version(item) };
+            super::set_status(UpdateStatus::ReadyToInstall { version });
+            true
+        }
     }
 );
 
